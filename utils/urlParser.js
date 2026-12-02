@@ -9,6 +9,12 @@ function extractUrls(text) {
   return text.match(/https?:\/\/\S+/g) || [];
 }
 
+const INSTAGRAM_PATH_SEGMENTS = ['p', 'reel', 'reels', 'tv', 'share', 'stories'];
+
+function isInstagramUrl(url) {
+  return url.includes('instagram.com');
+}
+
 function isLikelyInstagramVideoUrl(url) {
   try {
     const { pathname } = new URL(url);
@@ -20,7 +26,7 @@ function isLikelyInstagramVideoUrl(url) {
 
     const firstSegment = segments[0].toLowerCase();
 
-    return ['reels','reel', 'tv'].includes(firstSegment);
+    return INSTAGRAM_PATH_SEGMENTS.includes(firstSegment);
   } catch {
     return false;
   }
@@ -28,7 +34,7 @@ function isLikelyInstagramVideoUrl(url) {
 
 function getEmbedVariants(url) {
 
-  if (url.includes('instagram.com') || url.includes('instagram/reels') || url.includes('instagram/reel') || url.includes('instagram/tv')) {
+  if (isInstagramUrl(url)) {
     return [url]
   }
 
@@ -112,7 +118,7 @@ export async function urlParser(message) {
 
   const supported = urls.filter(
     (url) =>
-      url.includes('instagram.com') ||
+      isInstagramUrl(url) ||
       url.includes('twitter.com') ||
       url.includes('//x.com'),
   );
@@ -127,7 +133,7 @@ export async function urlParser(message) {
     log('UrlParser', 'Processing URL:', url);
     const variants = getEmbedVariants(url);
 
-    if (url.includes('instagram.com') || url.includes('instagram/reels') || url.includes('instagram/reel') || url.includes('instagram/tv')) {
+    if (isInstagramUrl(url)) {
       if (!isLikelyInstagramVideoUrl(url)) {
         log('UrlParser', 'Skipping non-video Instagram URL at parser entrypoint:', url);
         continue;
