@@ -1,17 +1,20 @@
-import { error as logError } from '../utils/logger.js';
+import { error as logError, log } from '../utils/logger.js';
+import { createCooldown } from '../utils/cooldown.js';
 
 const IMAGE_GEN_URL_BASE = 'https://image.pollinations.ai/prompt';
 
 // Pollinations' free tier allows one image at a time, at least 45s apart per IP.
-const IMAGE_WAIT_MS = 45_000;
-const IMAGE_POLL_INTERVAL_MS = 2_000;
-const DEFAULT_RETRY_IN_MS = 45_000;
+// The window starts when the request is received, not when the image finishes,
+// and it is opened even by requests that later fail with a 5xx or a timeout.
+const IMAGE_GEN_COOLDOWN_MS = 45_000;
+const IMAGE_REQUEST_TIMEOUT_MS = 60_000;
 
 // The free tier has a single slot per IP, so parallel generations would just
 // fight over it. Allow one at a time and reject the rest immediately.
 let generationInFlight = false;
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Shared across commands: every image request must respect the per-IP window.
+const imageGenCooldown = createCooldown(IMAGE_GEN_COOLDOWN_MS);
 
 /**
  * Reads a `Retry-After` header, which may be either seconds or an HTTP date.
@@ -46,64 +49,74 @@ async function discardBody(response) {
 }
 
 /**
- * Polls the Pollinations image URL until it returns an actual image.
+ * Sends exactly one image request and classifies the outcome.
  *
- * A 200 alone is not enough: while the per-IP slot is unavailable the API
- * answers 402/429 with a JSON body, and Fluxer would embed that as a broken
- * image. Only `200 + image/*` counts as ready. In that case the body is read to
- * completion so the image is cached before the embed URL is handed to Fluxer.
- *
- * Rate-limit responses (402/429) are surfaced immediately with their
- * `Retry-After`, while transient errors (5xx, network, timeouts) are retried
- * until the overall budget is spent.
+ * Pollinations serves the image synchronously, so polling is not needed. More
+ * importantly, a retry inside the same command arrives while the 45s window
+ * opened by the first request is still open, so it would always receive a 402.
+ * Failed requests (5xx, timeouts) can still consume the free-tier slot, which
+ * is why the caller keeps the cooldown started at request time.
  *
  * @param {string} url
- * @returns {Promise<{ ready: boolean, retryInMs: number }>}
+ * @returns {Promise<
+ *   { ready: true } |
+ *   { ready: false, reason: 'rate_limited', retryInMs: number } |
+ *   { ready: false, reason: 'transient', retryInMs: number|null }
+ * >}
  */
-async function waitForImage(url) {
-  const deadline = Date.now() + IMAGE_WAIT_MS;
-  let retryInMs = null;
+async function requestImage(url) {
+  const startedAt = Date.now();
+  let response;
 
-  while (true) {
-    const remaining = deadline - Date.now();
-
-    if (remaining <= 0) {
-      return { ready: false, retryInMs: retryInMs ?? DEFAULT_RETRY_IN_MS };
-    }
-
-    try {
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(remaining),
-      });
-
-      const contentType = response.headers.get('content-type') ?? '';
-
-      if (response.ok && contentType.startsWith('image/')) {
-        await response.arrayBuffer();
-        return { ready: true, retryInMs: 0 };
-      }
-
-      retryInMs = parseRetryAfterMs(response.headers.get('retry-after'));
-      await discardBody(response);
-
-      // The free slot is closed: fail fast and let the caller tell the user
-      // when to try again instead of polling through the whole window.
-      if (response.status === 402 || response.status === 429) {
-        return { ready: false, retryInMs: retryInMs ?? DEFAULT_RETRY_IN_MS };
-      }
-    } catch {
-      // Network error or attempt timeout: retry until the budget runs out.
-      retryInMs = null;
-    }
-
-    const delay = Math.min(
-      retryInMs ?? IMAGE_POLL_INTERVAL_MS,
-      Math.max(0, deadline - Date.now()),
+  try {
+    response = await fetch(url, {
+      signal: AbortSignal.timeout(IMAGE_REQUEST_TIMEOUT_MS),
+    });
+  } catch (error) {
+    log(
+      'ImgGen',
+      `Image request failed after ${Date.now() - startedAt}ms:`,
+      error.message,
     );
 
-    await wait(delay > 0 ? delay : IMAGE_POLL_INTERVAL_MS);
-    retryInMs = null;
+    return { ready: false, reason: 'transient', retryInMs: null };
   }
+
+  const contentType = response.headers.get('content-type') ?? '';
+  const retryAfter = response.headers.get('retry-after');
+  const retryInMs = parseRetryAfterMs(retryAfter);
+
+  log(
+    'ImgGen',
+    `Image request status=${response.status} content-type=${contentType || 'none'} retry-after=${retryAfter ?? 'none'} elapsed=${Date.now() - startedAt}ms`,
+  );
+
+  if (response.ok && contentType.startsWith('image/')) {
+    try {
+      await response.arrayBuffer();
+      return { ready: true };
+    } catch {
+      // The image arrived but the body could not be read; the server still
+      // used a generation slot, so retrying here would only get a 402.
+      return { ready: false, reason: 'transient', retryInMs: null };
+    }
+  }
+
+  await discardBody(response);
+
+  // The free slot is closed: fail fast and use the server's Retry-After.
+  if (response.status === 402 || response.status === 429) {
+    return {
+      ready: false,
+      reason: 'rate_limited',
+      retryInMs: retryInMs ?? IMAGE_GEN_COOLDOWN_MS,
+    };
+  }
+
+  // 5xx and non-image 200s are transient. The request may already have opened
+  // the free-tier window, so the caller reports the failure and keeps the
+  // cooldown instead of retrying immediately.
+  return { ready: false, reason: 'transient', retryInMs };
 }
 
 export async function handleImageGen(message, args) {
@@ -125,12 +138,24 @@ export async function handleImageGen(message, args) {
     });
   }
 
+  // Step 3: Block calls that arrive while the per-IP window is still open.
+  const remainingMs = imageGenCooldown.remainingMs();
+
+  if (remainingMs > 0) {
+    const seconds = Math.ceil(remainingMs / 1000);
+
+    return message.reply({
+      ping: false,
+      content: `Geração de imagem em intervalo. Tente novamente em ${seconds} segundos.`,
+    });
+  }
+
   generationInFlight = true;
 
   let loadingMessage;
 
   try {
-    // Step 3: Send initial progress embed to the channel.
+    // Step 4: Send initial progress embed to the channel.
     loadingMessage = await message.reply({
       ping: false,
       embeds: [{
@@ -140,25 +165,50 @@ export async function handleImageGen(message, args) {
       }]
     });
 
-    // Step 4: Construct Pollinations AI image URL with encoded prompt.
+    // Step 5: Construct Pollinations AI image URL with encoded prompt.
     const imageUrl = `${IMAGE_GEN_URL_BASE}/${encodeURIComponent(prompt)}`;
 
-    // Step 5: Wait until the URL actually serves an image (see waitForImage).
-    const { ready, retryInMs } = await waitForImage(imageUrl);
+    // Step 6: Start the cooldown before the request. Pollinations anchors its
+    // 45s window at request start, and even failed requests can consume it.
+    imageGenCooldown.start();
 
-    if (!ready) {
-      const seconds = Math.ceil(retryInMs / 1000);
+    const result = await requestImage(imageUrl);
+
+    if (!result.ready) {
+      if (result.reason === 'rate_limited') {
+        // The server's Retry-After is authoritative; sync the local window.
+        imageGenCooldown.sync(result.retryInMs);
+
+        const seconds = Math.ceil(result.retryInMs / 1000);
+
+        return await loadingMessage.edit({
+          embeds: [{
+            title: "Geração de imagem em intervalo.",
+            description: `A API está no intervalo entre gerações. Por favor, tente novamente em ${seconds} segundos.`,
+            color: 0xFF0000,
+          }]
+        });
+      }
+
+      // 5xx, timeout or a non-image body: the slot may already be used, so do
+      // not retry inside this command. Report the failure and keep the local
+      // window so the next command waits instead of hitting a guaranteed 402.
+      const waitMs = imageGenCooldown.remainingMs();
+      const waitSeconds = Math.ceil(waitMs / 1000);
+      const description = waitSeconds > 0
+        ? `A API não retornou uma imagem e pode ter consumido o intervalo. Tente novamente em ${waitSeconds} segundos.`
+        : "A API não retornou uma imagem. Tente novamente em instantes.";
 
       return await loadingMessage.edit({
         embeds: [{
-          title: "Geração de imagem em intervalo.",
-          description: `A API está no intervalo entre gerações. Por favor, tente novamente em ${seconds} segundos.`,
+          title: "Não foi possível gerar a imagem agora.",
+          description,
           color: 0xFF0000,
         }]
       });
     }
 
-    // Step 6: Edit loading message to present the now-cached image embed.
+    // Step 7: Edit loading message to present the now-cached image embed.
     await loadingMessage.edit({
       embeds: [{
         title: prompt,
@@ -168,7 +218,7 @@ export async function handleImageGen(message, args) {
     });
 
   } catch (error) {
-    // Step 7: Catch and log unexpected generation errors, reporting failure to user.
+    // Step 8: Catch and log unexpected generation errors, reporting failure to user.
     logError('ImgGen', 'Image generation error:', error);
 
     const failureEmbed = {
