@@ -45,11 +45,13 @@ jobs:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_TAG: ${{ github.sha }}
+          WATCH_PUBLIC_HOST: ${{ secrets.SERVER_IP }}
+          WATCH_CONTROL_SECRET: ${{ secrets.WATCH_CONTROL_SECRET }}
         with:
           host: ${{ secrets.SERVER_IP }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE_TAG
+          envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE_TAG,WATCH_PUBLIC_HOST,WATCH_CONTROL_SECRET
           script: |
             cd ~/projects/L4RI
             git pull --ff-only
@@ -61,9 +63,15 @@ jobs:
             echo "CLIENT_ID=${{ vars.CLIENT_ID }}" >> config/.env
             echo "TARGET_GAMESNOT_CHANNEL_ID=${{ vars.TARGET_GAMESNOT_CHANNEL_ID }}" >> config/.env
             echo "TARGET_GUILD_ID=${{ vars.TARGET_GUILD_ID }}" >> config/.env
+            echo "WATCH_HTTP_PORT=${{ vars.WATCH_HTTP_PORT }}" >> config/.env
+            echo "WATCH_MEDIA_PORT=${{ vars.WATCH_MEDIA_PORT }}" >> config/.env
+            echo "WATCH_JAR_PATH=${{ vars.WATCH_JAR_PATH }}" >> config/.env
+            echo "WATCH_MEDIA_DIR=${{ vars.WATCH_MEDIA_DIR }}" >> config/.env
+            printf 'WATCH_PUBLIC_HOST=%s\n' "$WATCH_PUBLIC_HOST" >> config/.env
+            printf 'WATCH_CONTROL_SECRET=%s\n' "$WATCH_CONTROL_SECRET" >> config/.env
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
-            docker compose -f docker/docker-compose.yml pull bot
-            docker compose -f docker/docker-compose.yml up -d --no-build bot
+            docker compose -f docker/docker-compose.yml pull l4ri
+            docker compose -f docker/docker-compose.yml up -d --no-build l4ri
 
             # Remove old image tags for this repo, keeping 'latest' and the current commit SHA
             docker images ghcr.io/icaro662/l4ri --format "{{.Tag}}" | grep -v -E "latest|$IMAGE_TAG" | xargs -I {} docker rmi ghcr.io/icaro662/l4ri:{} || true

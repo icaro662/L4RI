@@ -8,6 +8,7 @@ import { Groq } from "groq-sdk";
 import { handleCommand } from './utils/cmdFilter.js';
 import { error as logError, log } from './utils/logger.js';
 import { gamesFetchInterval } from './commands/freeGames.js';
+import { stopRoom } from './services/watchPartyService.js';
 import consoleStamp from 'console-stamp';
 
 consoleStamp(console, {
@@ -128,6 +129,37 @@ client.on(Events.Ready, async () => {
     } else {
       log('Index', 'Free Games feature disabled.\n(Set TARGET_GAMESNOT_CHANNEL_ID in .env to enable.)');
     }
+});
+
+let isShuttingDown = false;
+
+async function shutdown(signal) {
+  if (isShuttingDown) {
+    process.exit(1);
+    return;
+  }
+
+  isShuttingDown = true;
+  log('Index', `Received ${signal}. Shutting down...`);
+
+  try {
+    const result = await stopRoom();
+    if (result.stopped) {
+      log('Index', `Stopped watch party for "${result.movie}".`);
+    }
+  } catch (err) {
+    logError('Index', 'Failed to stop watch party during shutdown:', err);
+  } finally {
+    process.exit(0);
+  }
+}
+
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
 });
 
 /*

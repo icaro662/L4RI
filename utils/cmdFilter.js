@@ -39,7 +39,7 @@ export async function handleCommand(
         logError('CmdFilter', 'An unexpected error occurred:', error);
       }
     } else if (message.content.startsWith(prefix)) {
-      const args = message.content.slice(prefix.length).trim().split(" ");
+      const args = message.content.slice(prefix.length).trim().split(/\s+/);
       const command = args.shift().toLowerCase();
 
       try {
@@ -65,6 +65,8 @@ export async function handleCommand(
           await uniHandler.handleWikiRandom(message, args);
         } else if (command === "wiki") {
           await uniHandler.handleWikiSearch(message, args);
+        } else if (command === "watch") {
+          await uniHandler.handleWatch(message, args);
         } else if (command === "help") {
           await message.reply({
             ping: false,
@@ -90,6 +92,13 @@ export async function handleCommand(
                   Comandos de utilidade:\n
                   !avatar or !avatar @menção - Retorna seu avatar ou avatar do membro mencionado\n
                   !canvas caption [texto] - Insere um texto em uma imagem\n
+
+                  Watch party:\n
+
+                  !watch list - Lista os filmes disponíveis\n
+                  !watch start [filme] - Inicia uma watch party\n
+                  !watch status - Mostra o status da watch party\n
+                  !watch stop - Encerra a watch party\n
                         
                   Outros comandos:\n
                         

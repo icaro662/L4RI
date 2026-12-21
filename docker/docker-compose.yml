@@ -1,7 +1,14 @@
 services:
-  bot:
+  l4ri:
     image: ghcr.io/icaro662/l4ri:${IMAGE_TAG:-latest}
     container_name: L4RI
     env_file:
       - ../config/.env
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    volumes:
+      - /root/assets/movies:/movies:ro
+      - /root/watchparty.jar:/app/watchparty.jar:ro
     restart: unless-stopped
+    stop_grace_period: 15s

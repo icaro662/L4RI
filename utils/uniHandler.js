@@ -14,6 +14,7 @@ import { handleCanvas } from '../commands/canvas.js';
 import { handleImageGen } from '../commands/imgGen.js';
 import { handleWikiRandom } from '../commands/wiki.js';
 import { handleWikiSearch } from '../commands/wiki.js';
+import { handleWatch } from '../commands/watch.js';
 
 const uniHandler = {
   handleGrok,
@@ -27,6 +28,7 @@ const uniHandler = {
   handleImageGen,
   handleWikiRandom,
   handleWikiSearch,
+  handleWatch,
 };
 
 export default uniHandler;
