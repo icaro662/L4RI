@@ -9,6 +9,6 @@ services:
       - "8081:8081"
     volumes:
       - /root/assets/movies:/movies:ro
-      - /root/watchparty.jar:/app/watchparty.jar:ro
+      - /root/watchparty/watchparty.jar:/app/watchparty.jar:ro
     restart: unless-stopped
     stop_grace_period: 15s
