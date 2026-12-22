@@ -1,6 +1,7 @@
 import uniHandler from "./uniHandler.js";
 import { urlParser } from "./urlParser.js";
 import { error as logError } from './logger.js';
+import { getUploadUrl } from "./publicUrls.js";
 
 const DEFAULT_PREFIX = "!";
 const DEFAULT_MENTION = "<@1483928797831864671>";
@@ -99,6 +100,7 @@ export async function handleCommand(
                   !watch start [filme] - Inicia uma watch party\n
                   !watch status - Mostra o status da watch party\n
                   !watch stop - Encerra a watch party\n
+                  Enviar filmes: ${getUploadUrl()}\n
                         
                   Outros comandos:\n
                         
