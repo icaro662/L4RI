@@ -53,9 +53,9 @@ jobs:
           host: ${{ secrets.SERVER_IP }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script_stop: true
           envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE_TAG,WATCH_PUBLIC_HOST,WATCH_CONTROL_SECRET,ADMIN_PASSWORD,ADMIN_SESSION_SECRET
           script: |
+            set -euo pipefail
             cd /root/L4RI
             git fetch origin main
             git reset --hard origin/main
