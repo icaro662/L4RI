@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin Panel · L4RI</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3">
+</head>
+<body>
+  <header class="topbar">
+    <h1>L4RI Admin</h1>
+    <div class="topbar-actions">
+      <button id="refresh-button" class="button" type="button">Refresh</button>
+      <button id="logout-button" class="button danger-outline" type="button">Log out</button>
+    </div>
+  </header>
+
+  <div id="admin-alert" class="alert" role="alert" hidden></div>
+
+  <main class="grid admin-grid">
+    <section class="card storage-card">
+      <h2>Storage</h2>
+      <div id="storage-panel" class="muted">Loading…</div>
+    </section>
+
+    <section class="card active-uploads-card">
+      <h2>Active uploads</h2>
+      <div id="active-uploads-panel" class="muted">Loading…</div>
+    </section>
+
+    <section class="card wide">
+      <h2>Watch party</h2>
+      <div id="party-panel" class="muted">Loading…</div>
+    </section>
+
+    <section class="card wide">
+      <h2>Available movies</h2>
+      <div id="movies-panel" class="muted">Loading…</div>
+    </section>
+
+    <section class="card wide">
+      <h2>Validation queue</h2>
+      <div id="queue-panel" class="muted">Loading…</div>
+    </section>
+
+    <section class="card wide">
+      <h2>Rate limits</h2>
+      <div id="rate-limits-panel" class="muted">Loading…</div>
+    </section>
+  </main>
+
+  <script src="/static/admin.js?v=3" defer></script>
+</body>
+</html>

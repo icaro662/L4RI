@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enviar um filme · L4RI</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3">
+</head>
+<body class="upload-body">
+  <main class="upload-page">
+    <section class="card upload-card">
+      <div class="upload-heading">
+        <h1>Enviar um filme</h1>
+        <div id="info-wrap" class="info-wrap">
+          <button
+            id="info-button"
+            class="info-button"
+            type="button"
+            aria-label="Informações sobre o envio"
+            aria-describedby="upload-info-tooltip"
+            aria-expanded="false"
+            aria-controls="upload-info-tooltip"
+          >i</button>
+          <div id="upload-info-tooltip" class="tooltip" role="tooltip">
+            <p>Envie apenas arquivos <strong>.mp4</strong> entre <strong id="info-min-size">350 MB</strong> e <strong id="info-max-size">3 GB</strong>.</p>
+            <p>O arquivo vai para a fila de validação e só fica disponível para o watch party depois que um admin aprovar.</p>
+          </div>
+        </div>
+      </div>
+
+      <form id="upload-form" novalidate>
+        <label id="drop-zone" class="drop-zone" for="file-input">
+          <span class="drop-title">Arraste um MP4 aqui</span>
+          <span class="drop-subtitle">ou clique para escolher um arquivo</span>
+          <input id="file-input" name="file" type="file" accept=".mp4,video/mp4" required>
+        </label>
+
+        <div id="file-info" class="file-info">Nenhum arquivo selecionado.</div>
+
+        <progress id="upload-progress" max="100" value="0" hidden></progress>
+
+        <button id="upload-button" class="button primary" type="submit"><bold>Enviar filme</bold></button>
+      </form>
+
+      <div id="upload-status" class="status" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+    </section>
+  </main>
+  <script src="/static/upload.js?v=3" defer></script>
+</body>
+</html>

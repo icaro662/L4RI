@@ -18,6 +18,13 @@ const SIGKILL_WAIT_MS = 1000;
 
 let activeSession = null;
 let starting = false;
+let lifecycleQueue = Promise.resolve();
+
+function runLifecycle(task) {
+  const run = lifecycleQueue.then(task, task);
+  lifecycleQueue = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 function parsePort(value, fallback, name) {
   const raw = value === undefined || value === null || String(value).trim() === ""
@@ -196,10 +203,56 @@ export function getActiveSession() {
 }
 
 /**
+ * Returns the active room's admin URL. Intended for authenticated admin
+ * surfaces only; never log or return this to public callers.
+ */
+export function getActiveAdminUrl() {
+  return activeSession?.adminUrl || null;
+}
+
+async function validateStartRequest({ movie, adminId }) {
+  const config = getConfig();
+
+  if (!config.publicHost) {
+    throw new Error("WATCH_PUBLIC_HOST is not configured.");
+  }
+  if (!config.controlSecret) {
+    throw new Error("WATCH_CONTROL_SECRET is not configured.");
+  }
+
+  const normalizedAdminId = String(adminId ?? "").trim();
+  if (!normalizedAdminId) {
+    throw new Error("An admin user ID is required.");
+  }
+
+  const requestedMovie = typeof movie === "string" ? movie.trim() : "";
+  if (!requestedMovie) {
+    throw new Error("A movie filename is required.");
+  }
+
+  const moviePath = resolveMoviePath(requestedMovie, config.mediaDir);
+  if (!moviePath) {
+    throw new Error("Invalid movie filename.");
+  }
+
+  const jarStats = await fs.stat(config.jarPath).catch(() => null);
+  if (!jarStats?.isFile()) {
+    throw new Error("Watch party jar was not found at WATCH_JAR_PATH.");
+  }
+
+  const movies = await readMovies(config.mediaDir);
+  if (!movies.includes(requestedMovie)) {
+    throw new Error(`Movie not found: ${requestedMovie}`);
+  }
+
+  return { config, movie: requestedMovie, adminId: normalizedAdminId };
+}
+
+/**
  * Starts a single watch-party JVM for the requested movie.
  * Returns active room info if a room is already running or starting.
  */
-export async function startRoom({ movie, adminId } = {}) {
+async function startRoomInternal({ movie, adminId } = {}) {
   if (activeSession) {
     return {
       started: false,
@@ -218,39 +271,10 @@ export async function startRoom({ movie, adminId } = {}) {
   starting = true;
 
   try {
-    const config = getConfig();
-
-    if (!config.publicHost) {
-      throw new Error("WATCH_PUBLIC_HOST is not configured.");
-    }
-    if (!config.controlSecret) {
-      throw new Error("WATCH_CONTROL_SECRET is not configured.");
-    }
-
-    const normalizedAdminId = String(adminId ?? "").trim();
-    if (!normalizedAdminId) {
-      throw new Error("An admin user ID is required.");
-    }
-
-    const requestedMovie = typeof movie === "string" ? movie.trim() : "";
-    if (!requestedMovie) {
-      throw new Error("A movie filename is required.");
-    }
-
-    const moviePath = resolveMoviePath(requestedMovie, config.mediaDir);
-    if (!moviePath) {
-      throw new Error("Invalid movie filename.");
-    }
-
-    const jarStats = await fs.stat(config.jarPath).catch(() => null);
-    if (!jarStats?.isFile()) {
-      throw new Error("Watch party jar was not found at WATCH_JAR_PATH.");
-    }
-
-    const movies = await readMovies(config.mediaDir);
-    if (!movies.includes(requestedMovie)) {
-      throw new Error(`Movie not found: ${requestedMovie}`);
-    }
+    const { config, movie: requestedMovie, adminId: normalizedAdminId } = await validateStartRequest({
+      movie,
+      adminId,
+    });
 
     const adminToken = randomBytes(24).toString("hex");
     const joinUrl = `http://${config.publicHost}:${config.httpPort}/`;
@@ -441,7 +465,7 @@ export async function getStatus() {
  * Gracefully stops the active watch-party worker, escalating from the control
  * endpoint to SIGTERM and finally SIGKILL.
  */
-export async function stopRoom() {
+async function stopRoomInternal() {
   const session = activeSession;
   if (!session) return { stopped: false, reason: "not_running" };
 
@@ -490,4 +514,41 @@ export async function stopRoom() {
   }
 
   return { stopped: true, movie };
+}
+
+async function replaceRoomInternal({ movie, adminId } = {}) {
+  const active = activeSession;
+  if (!active) {
+    return { started: false, replaced: false, reason: "not_running" };
+  }
+
+  const targetMovie = movie === undefined ? active.movie : movie;
+  const targetAdminId = adminId === undefined ? active.adminId : adminId;
+
+  // Validate the new target before stopping the running room.
+  await validateStartRequest({ movie: targetMovie, adminId: targetAdminId });
+
+  const stopped = await stopRoomInternal();
+  if (!stopped.stopped) {
+    return { started: false, replaced: false, reason: stopped.reason };
+  }
+
+  const started = await startRoomInternal({ movie: targetMovie, adminId: targetAdminId });
+  return { ...started, replaced: true };
+}
+
+export function startRoom(options) {
+  return runLifecycle(() => startRoomInternal(options));
+}
+
+export function stopRoom() {
+  return runLifecycle(() => stopRoomInternal());
+}
+
+/**
+ * Restarts the active room with a different movie and/or admin.
+ * Returns { started: false, reason: "not_running" } when idle.
+ */
+export function replaceRoom(options) {
+  return runLifecycle(() => replaceRoomInternal(options));
 }

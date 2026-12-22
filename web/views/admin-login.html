@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin Login · L4RI</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3">
+</head>
+<body>
+  <main class="page narrow">
+    <section class="card">
+      <h1>Admin login</h1>
+      <p class="muted">Sign in to manage uploads, movies, and the watch party.</p>
+      <div id="login-error" class="alert error" role="alert">{{ERROR}}</div>
+      <form method="post" action="/admin/login" class="stack">
+        <label for="password">Admin password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+        <button class="button primary" type="submit">Sign in</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

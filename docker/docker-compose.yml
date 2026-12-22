@@ -7,8 +7,10 @@ services:
     ports:
       - "8080:8080"
       - "8081:8081"
+      - "3000:3000"
     volumes:
-      - /root/assets/movies:/movies:ro
+      - /root/assets/movies:/movies:rw
+      - /root/assets/uploads:/uploads:rw
       - /root/watchparty/watchparty.jar:/app/watchparty.jar:ro
     restart: unless-stopped
     stop_grace_period: 15s

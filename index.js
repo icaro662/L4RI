@@ -9,6 +9,7 @@ import { handleCommand } from './utils/cmdFilter.js';
 import { error as logError, log } from './utils/logger.js';
 import { gamesFetchInterval } from './commands/freeGames.js';
 import { stopRoom } from './services/watchPartyService.js';
+import { startWebServer, stopWebServer } from './web/server.js';
 import consoleStamp from 'console-stamp';
 
 consoleStamp(console, {
@@ -143,6 +144,12 @@ async function shutdown(signal) {
   log('Index', `Received ${signal}. Shutting down...`);
 
   try {
+    await stopWebServer();
+  } catch (err) {
+    logError('Index', 'Failed to stop web server during shutdown:', err);
+  }
+
+  try {
     const result = await stopRoom();
     if (result.stopped) {
       log('Index', `Stopped watch party for "${result.movie}".`);
@@ -161,6 +168,8 @@ process.on('SIGINT', () => {
 process.on('SIGTERM', () => {
   void shutdown('SIGTERM');
 });
+
+await startWebServer();
 
 /*
 Finally, the bot logs in using the provided token and connects to the Fluxer API through the WebSocketManager instance. This establishes the bot's connection and allows it to start receiving events and processing commands.
