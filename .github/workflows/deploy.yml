@@ -88,8 +88,38 @@ jobs:
             echo "WEB_TRUST_PROXY=${{ vars.WEB_TRUST_PROXY }}" >> config/.env
             mkdir -p /root/assets/movies /root/assets/uploads
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+            export IMAGE_TAG="${{ github.sha }}"
+            echo "Deploying image tag $IMAGE_TAG"
             docker compose -f docker/docker-compose.yml pull l4ri
-            docker compose -f docker/docker-compose.yml up -d --no-build --remove-orphans l4ri
+            docker compose -f docker/docker-compose.yml up -d --force-recreate --no-build --remove-orphans l4ri
+
+            running_image="$(docker inspect L4RI --format '{{.Config.Image}}')"
+            echo "Running container image: $running_image"
+            case "$running_image" in
+              *":$IMAGE_TAG") ;;
+              *)
+                echo "Deployment failed: expected image tag $IMAGE_TAG, got $running_image" >&2
+                exit 1
+                ;;
+            esac
+
+            healthy=0
+            for i in $(seq 1 20); do
+              if curl -fsS --max-time 2 http://127.0.0.1:3000/healthz >/dev/null; then
+                healthy=1
+                break
+              fi
+              sleep 1
+            done
+
+            if [ "$healthy" -ne 1 ]; then
+              echo "Deployment health check failed: http://127.0.0.1:3000/healthz is not responding" >&2
+              docker compose -f docker/docker-compose.yml ps >&2 || true
+              docker logs --tail 150 L4RI >&2 || true
+              exit 1
+            fi
+
+            docker tag "ghcr.io/icaro662/l4ri:$IMAGE_TAG" ghcr.io/icaro662/l4ri:latest
 
             # Remove old image tags for this repo, keeping 'latest' and the current commit SHA
             docker images ghcr.io/icaro662/l4ri --format "{{.Tag}}" | grep -v -E "latest|$IMAGE_TAG" | xargs -I {} docker rmi ghcr.io/icaro662/l4ri:{} || true
