@@ -69,14 +69,14 @@ jobs:
             echo "TARGET_GUILD_ID=${{ vars.TARGET_GUILD_ID }}" >> config/.env
             echo "WATCH_HTTP_PORT=${{ vars.WATCH_HTTP_PORT }}" >> config/.env
             echo "WATCH_MEDIA_PORT=${{ vars.WATCH_MEDIA_PORT }}" >> config/.env
-            echo "WATCH_JAR_PATH=${{ vars.WATCH_JAR_PATH }}" >> config/.env
-            echo "WATCH_MEDIA_DIR=${{ vars.WATCH_MEDIA_DIR }}" >> config/.env
+            echo "WATCH_JAR_PATH=/app/watchparty.jar" >> config/.env
+            echo "WATCH_MEDIA_DIR=/movies" >> config/.env
             printf 'WATCH_PUBLIC_HOST=%s\n' "$WATCH_PUBLIC_HOST" >> config/.env
             printf 'WATCH_CONTROL_SECRET=%s\n' "$WATCH_CONTROL_SECRET" >> config/.env
             printf 'ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD" >> config/.env
             printf 'ADMIN_SESSION_SECRET=%s\n' "$ADMIN_SESSION_SECRET" >> config/.env
             echo "WEB_PORT=${{ vars.WEB_PORT }}" >> config/.env
-            echo "UPLOAD_DIR=${{ vars.UPLOAD_DIR }}" >> config/.env
+            echo "UPLOAD_DIR=/uploads" >> config/.env
             echo "UPLOAD_MIN_BYTES=${{ vars.UPLOAD_MIN_BYTES }}" >> config/.env
             echo "UPLOAD_MAX_BYTES=${{ vars.UPLOAD_MAX_BYTES }}" >> config/.env
             echo "UPLOAD_RESERVE_BYTES=${{ vars.UPLOAD_RESERVE_BYTES }}" >> config/.env
@@ -86,12 +86,22 @@ jobs:
             echo "UPLOAD_MAX_CONCURRENT=${{ vars.UPLOAD_MAX_CONCURRENT }}" >> config/.env
             echo "WEB_COOKIE_SECURE=${{ vars.WEB_COOKIE_SECURE }}" >> config/.env
             echo "WEB_TRUST_PROXY=${{ vars.WEB_TRUST_PROXY }}" >> config/.env
-            mkdir -p /root/assets/movies /root/assets/uploads
+            echo "MOVIES_VPS_PATH=${{ vars.MOVIES_VPS_PATH }}" >> config/.env
+            echo "WATCHJAR_VPS_PATH=${{ vars.WATCHJAR_VPS_PATH }}" >> config/.env
+            echo "UPLOADS_VPS_PATH=${{ vars.UPLOADS_VPS_PATH }}" >> config/.env
+            MOVIES_PATH="${{ vars.MOVIES_VPS_PATH }}"
+            UPLOADS_PATH="${{ vars.UPLOADS_VPS_PATH }}"
+            WATCHJAR_PATH="${{ vars.WATCHJAR_VPS_PATH }}"
+            mkdir -p "${MOVIES_PATH:-/root/assets/movies}" "${UPLOADS_PATH:-/root/assets/uploads}"
+            if [ ! -f "${WATCHJAR_PATH:-/root/watchparty/watchparty.jar}" ]; then
+              echo "Deployment failed: watch party jar not found at ${WATCHJAR_PATH:-/root/watchparty/watchparty.jar}" >&2
+              exit 1
+            fi
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
             export IMAGE_TAG="${{ github.sha }}"
             echo "Deploying image tag $IMAGE_TAG"
-            docker compose -f docker/docker-compose.yml pull l4ri
-            docker compose -f docker/docker-compose.yml up -d --force-recreate --no-build --remove-orphans l4ri
+            docker compose --env-file config/.env -f docker/docker-compose.yml pull l4ri
+            docker compose --env-file config/.env -f docker/docker-compose.yml up -d --force-recreate --no-build --remove-orphans l4ri
 
             running_image="$(docker inspect L4RI --format '{{.Config.Image}}')"
             echo "Running container image: $running_image"
@@ -114,7 +124,7 @@ jobs:
 
             if [ "$healthy" -ne 1 ]; then
               echo "Deployment health check failed: http://127.0.0.1:3000/healthz is not responding" >&2
-              docker compose -f docker/docker-compose.yml ps >&2 || true
+              docker compose --env-file config/.env -f docker/docker-compose.yml ps >&2 || true
               docker logs --tail 150 L4RI >&2 || true
               exit 1
             fi

@@ -4,13 +4,17 @@ services:
     container_name: L4RI
     env_file:
       - ../config/.env
+    environment:
+      WATCH_MEDIA_DIR: /movies
+      WATCH_JAR_PATH: /app/watchparty.jar
+      UPLOAD_DIR: /uploads
     ports:
       - "8080:8080"
       - "8081:8081"
       - "3000:3000"
     volumes:
-      - /root/assets/movies:/movies:rw
-      - /root/assets/uploads:/uploads:rw
-      - /root/watchparty/watchparty.jar:/app/watchparty.jar:ro
+      - ${MOVIES_VPS_PATH:-/root/assets/movies}:/movies:rw
+      - ${UPLOADS_VPS_PATH:-/root/assets/uploads}:/uploads:rw
+      - ${WATCHJAR_VPS_PATH:-/root/watchparty/watchparty.jar}:/app/watchparty.jar:ro
     restart: unless-stopped
     stop_grace_period: 15s
