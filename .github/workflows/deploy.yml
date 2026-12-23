@@ -56,7 +56,7 @@ jobs:
           envs: GHCR_USERNAME,GHCR_TOKEN,IMAGE_TAG,WATCH_PUBLIC_HOST,WATCH_CONTROL_SECRET,ADMIN_PASSWORD,ADMIN_SESSION_SECRET
           script: |
             set -euo pipefail
-            cd /root/L4RI
+            cd /home/ubuntu/L4RI
             git fetch origin main
             git reset --hard origin/main
             echo "FLUXER_BOT_TOKEN=${{ secrets.FLUXER_BOT_TOKEN }}" > config/.env
