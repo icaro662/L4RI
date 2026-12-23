@@ -4,6 +4,7 @@ import {
   isInstagramVideoMetadata,
 } from './instagramDownloader.js';
 import { error as logError, log } from './logger.js';
+import { isWatchPartyActive } from '../services/watchPartyService.js';
 
 function extractUrls(text) {
   return text.match(/https?:\/\/\S+/g) || [];
@@ -136,6 +137,14 @@ export async function urlParser(message) {
     if (isInstagramUrl(url)) {
       if (!isLikelyInstagramVideoUrl(url)) {
         log('UrlParser', 'Skipping non-video Instagram URL at parser entrypoint:', url);
+        continue;
+      }
+
+      if (isWatchPartyActive()) {
+        await message.send({
+          ping: false,
+          content: 'Instagram downloads are paused while a watch party is running to protect playback stability.',
+        });
         continue;
       }
 

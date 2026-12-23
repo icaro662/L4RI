@@ -1,5 +1,9 @@
 import youtubedl from 'yt-dlp-exec';
 import { log } from './logger.js';
+import { isWatchPartyActive } from '../services/watchPartyService.js';
+
+const WATCH_PARTY_PAUSED_MESSAGE =
+  'Instagram downloads are paused while a watch party is running to protect playback stability.';
 
 const MAX_CAPTURE_BUFFER = 1024 * 1024 * 512;
 
@@ -60,6 +64,10 @@ function extractDirectMp4Url(metadata) {
 }
 
 export async function getInstagramMetadata(url) {
+  if (isWatchPartyActive()) {
+    throw new Error(WATCH_PARTY_PAUSED_MESSAGE);
+  }
+
   const cleanUrl = sanitizeInstagramUrl(url);
 
   const metadata = await youtubedl(
@@ -108,6 +116,10 @@ export function isInstagramVideoMetadata(metadata = {}) {
 }
 
 export async function downloadInstagramMediaToMemory(url, existingMetadata = null) {
+  if (isWatchPartyActive()) {
+    throw new Error(WATCH_PARTY_PAUSED_MESSAGE);
+  }
+
   const metadata = existingMetadata || (await getInstagramMetadata(url));
   const directUrl = extractDirectMp4Url(metadata);
 

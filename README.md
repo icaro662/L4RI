@@ -107,11 +107,10 @@ Instead of keeping main command algorithm and any side helper algorithm used, i 
 
   The web app is exposed over plain HTTP; consider putting it behind an HTTPS reverse proxy. Open port `3000` in the host firewall/cloud security list, and ensure `WATCH_MEDIA_DIR` (`/movies` in Docker) and `UPLOAD_DIR` (`/uploads` in Docker) are writable/mounted as shown in `docker/docker-compose.yml`.
 
-  Docker host path variables (set in `config/.env`, passed to Compose with `--env-file config/.env`). These are **host paths only**; Docker mounts them at the fixed container paths shown below, and `docker-compose.yml` pins `WATCH_MEDIA_DIR=/movies`, `UPLOAD_DIR=/uploads`, and `WATCH_JAR_PATH=/app/watchparty.jar` inside the container:
+  Docker host path variables (set in `config/.env`, passed to Compose with `--env-file config/.env`). These are **host paths only**; Docker mounts them at the fixed container paths shown below, and `docker-compose.yml` pins `WATCH_MEDIA_DIR=/movies`, `UPLOAD_DIR=/uploads`, and `WATCH_JAR_PATH=/app/lib/watchparty.jar` inside the container:
 
   * `MOVIES_VPS_PATH` (default `/root/assets/movies`) — host path mounted at `/movies`.
   * `UPLOADS_VPS_PATH` (default `/root/assets/uploads`) — host path mounted at `/uploads`.
-  * `WATCHJAR_VPS_PATH` (default `/root/watchparty/watchparty.jar`) — host path mounted at `/app/watchparty.jar`.
 
 To run the bot with Docker, make sure `config/.env` is configured and run:
 

@@ -107,6 +107,9 @@ export async function startWebServer() {
 
   const server = await new Promise((resolve, reject) => {
     const candidate = app.listen(config.webPort, "0.0.0.0");
+    // Large uploads can legitimately take longer than Node's default 5-minute request timeout.
+    candidate.requestTimeout = 0;
+    candidate.headersTimeout = 60_000;
     candidate.once("listening", () => resolve(candidate));
     candidate.once("error", reject);
   });

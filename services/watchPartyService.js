@@ -6,8 +6,12 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import axios from "axios";
 import { error as logError, log, warn } from "../utils/logger.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_JAR_PATH = path.resolve(__dirname, "../lib/watchparty.jar");
 
 const STARTUP_TIMEOUT_MS = 15000;
 const HEALTH_TIMEOUT_MS = 2000;
@@ -15,8 +19,13 @@ const SHUTDOWN_REQUEST_TIMEOUT_MS = 2000;
 const SHUTDOWN_WAIT_MS = 3000;
 const SIGTERM_WAIT_MS = 2000;
 const SIGKILL_WAIT_MS = 1000;
+const DEFAULT_WATCH_EMPTY_EXIT_MS = 30000;
+const DEFAULT_WATCH_IDLE_TIMEOUT_MS = 45000;
+const IDLE_SIGTERM_WAIT_MS = 10000;
+const IDLE_POLL_INTERVAL_MS = 5000;
 
 let activeSession = null;
+let activeChild = null;
 let starting = false;
 let lifecycleQueue = Promise.resolve();
 
@@ -46,15 +55,32 @@ function getMediaDir() {
 function getConfig() {
   const publicHost = (process.env.WATCH_PUBLIC_HOST || "").trim().replace(/\/+$/, "");
   const controlSecret = process.env.WATCH_CONTROL_SECRET || "";
+  const jarOverride = process.env.WATCH_JAR_PATH?.trim();
 
   return {
     httpPort: parsePort(process.env.WATCH_HTTP_PORT, 8080, "WATCH_HTTP_PORT"),
     mediaPort: parsePort(process.env.WATCH_MEDIA_PORT, 8081, "WATCH_MEDIA_PORT"),
-    jarPath: path.resolve(process.env.WATCH_JAR_PATH?.trim() || "/app/watchparty.jar"),
+    jarPath: jarOverride ? path.resolve(jarOverride) : DEFAULT_JAR_PATH,
     mediaDir: getMediaDir(),
     publicHost,
     controlSecret,
   };
+}
+
+function getWatchEmptyExitMs() {
+  const raw = process.env.WATCH_EMPTY_EXIT_MS?.trim();
+  if (!raw) return String(DEFAULT_WATCH_EMPTY_EXIT_MS);
+  return raw;
+}
+
+function getWatchIdleTimeoutMs() {
+  const raw = process.env.WATCH_IDLE_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_WATCH_IDLE_TIMEOUT_MS;
+
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : DEFAULT_WATCH_IDLE_TIMEOUT_MS;
 }
 
 function createSanitizer(secrets) {
@@ -102,7 +128,42 @@ function writeChildLine(streamName, line) {
 }
 
 function isProcessAlive(child) {
+  if (!child) return false;
   return child.exitCode === null && child.signalCode === null;
+}
+
+/**
+ * Returns true while a watchparty.jar process is alive (including startup).
+ * Used to pause CPU/bandwidth-heavy commands during watch parties.
+ */
+export function isWatchPartyActive() {
+  return isProcessAlive(activeChild);
+}
+
+function attachStdioErrorHandlers(child) {
+  for (const streamName of ["stdin", "stdout", "stderr"]) {
+    const stream = child[streamName];
+    if (!stream || typeof stream.on !== "function") continue;
+
+    stream.on("error", (err) => {
+      if (err?.code === "EPIPE") {
+        warn("WatchParty", `[watch-party] Ignored EPIPE on ${streamName} pipe.`);
+        return;
+      }
+      logError(
+        "WatchParty",
+        `[watch-party] ${streamName} stream error: ${err?.code || err?.message || "unknown error"}`,
+      );
+    });
+  }
+}
+
+function safeWriteChildStdin(child, data) {
+  if (!child.killed && child.stdin && child.stdin.writable) {
+    child.stdin.write(data);
+    return true;
+  }
+  return false;
 }
 
 function waitForExit(child, timeoutMs) {
@@ -235,9 +296,15 @@ async function validateStartRequest({ movie, adminId }) {
     throw new Error("Invalid movie filename.");
   }
 
-  const jarStats = await fs.stat(config.jarPath).catch(() => null);
-  if (!jarStats?.isFile()) {
-    throw new Error("Watch party jar was not found at WATCH_JAR_PATH.");
+  const jarStats = await fs.stat(config.jarPath).catch((err) => {
+    if (err?.code === "ENOENT") {
+      throw new Error(`Watch party jar was not found at ${config.jarPath}.`);
+    }
+    throw new Error(`Unable to access watch party jar at ${config.jarPath}: ${err?.message || "unknown error"}.`);
+  });
+  if (!jarStats.isFile()) {
+    const kind = jarStats.isDirectory() ? "a directory" : "not a regular file";
+    throw new Error(`Watch party jar path ${config.jarPath} must point to a file (found ${kind}).`);
   }
 
   const movies = await readMovies(config.mediaDir);
@@ -281,9 +348,17 @@ async function startRoomInternal({ movie, adminId } = {}) {
     const adminUrl = `http://${config.publicHost}:${config.httpPort}/?uid=${encodeURIComponent(normalizedAdminId)}&token=${encodeURIComponent(adminToken)}`;
     const startedAt = new Date().toISOString();
 
+    const jvmArgs = [
+      "-Xms64m",
+      "-Xmx224m",
+      "-XX:+UseSerialGC",
+      "-XX:MaxMetaspaceSize=96m",
+      "-XX:+ExitOnOutOfMemoryError",
+      "-jar",
+      config.jarPath,
+    ];
     const args = [
-      "-Xmx256m",
-      "-jar", config.jarPath,
+      ...jvmArgs,
       `--port=${config.httpPort}`,
       `--media-port=${config.mediaPort}`,
       `--media-dir=${config.mediaDir}`,
@@ -294,7 +369,15 @@ async function startRoomInternal({ movie, adminId } = {}) {
     ];
 
     const sanitize = createSanitizer([adminToken, config.controlSecret]);
-    const child = spawn("java", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("java", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        WATCH_EMPTY_EXIT_MS: getWatchEmptyExitMs(),
+      },
+    });
+    activeChild = child;
+    attachStdioErrorHandlers(child);
     const stderrTail = [];
 
     let isReady = false;
@@ -328,17 +411,35 @@ async function startRoomInternal({ movie, adminId } = {}) {
     attachLineStream(child.stdout, (line) => onLine("stdout", line));
     attachLineStream(child.stderr, (line) => onLine("stderr", line));
 
-    child.once("error", (err) => {
-      spawnFailed = true;
+    const clearSessionForChild = () => {
+      if (activeChild === child) activeChild = null;
+
+      const session = activeSession;
+      if (session?.process === child) {
+        stopIdleReaper(session);
+        activeSession = null;
+        return session;
+      }
+      return null;
+    };
+
+    child.on("error", (err) => {
       const reason = err?.code || err?.message || "unknown error";
+
+      if (err?.code === "EPIPE") {
+        warn("WatchParty", `[watch-party] Ignored EPIPE on child process.`);
+        return;
+      }
+
+      spawnFailed = true;
 
       if (!isReady) {
         rejectReady(new Error(`Failed to start watch party process: ${reason}`));
         return;
       }
 
-      if (activeSession?.process === child) {
-        activeSession = null;
+      const cleared = clearSessionForChild();
+      if (cleared) {
         logError("WatchParty", `[watch-party] Process error: ${reason}`);
       }
     });
@@ -347,6 +448,7 @@ async function startRoomInternal({ movie, adminId } = {}) {
       hasExited = true;
 
       if (!isReady) {
+        if (activeChild === child) activeChild = null;
         const tail = stderrTail.slice(-5).join(" | ");
         rejectReady(
           new Error(
@@ -356,13 +458,21 @@ async function startRoomInternal({ movie, adminId } = {}) {
         return;
       }
 
-      if (activeSession?.process === child) {
-        activeSession = null;
-        warn(
-          "WatchParty",
-          `[watch-party] Process stopped (code=${code ?? "null"}, signal=${signal ?? "null"}). Active room cleared.`,
-        );
+      const cleared = clearSessionForChild();
+      if (cleared) {
+        if (code === 0 && !signal) {
+          log("WatchParty", `[watch-party] Process exited cleanly (code=0). Active room cleared.`);
+        } else {
+          warn(
+            "WatchParty",
+            `[watch-party] Process stopped (code=${code ?? "null"}, signal=${signal ?? "null"}). Active room cleared.`,
+          );
+        }
       }
+    });
+
+    child.once("close", () => {
+      clearSessionForChild();
     });
 
     const startupTimer = setTimeout(() => {
@@ -377,19 +487,23 @@ async function startRoomInternal({ movie, adminId } = {}) {
     } catch (err) {
       clearTimeout(startupTimer);
       await terminateChild(child);
+      if (activeChild === child) activeChild = null;
       throw err;
     }
 
     clearTimeout(startupTimer);
 
-    activeSession = {
+    const session = {
       process: child,
       movie: requestedMovie,
       adminId: normalizedAdminId,
       startedAt,
       joinUrl,
       adminUrl,
+      idleReaper: null,
     };
+    activeSession = session;
+    startIdleReaper(session, config);
 
     log("WatchParty", `[watch-party] Started room for "${requestedMovie}" (pid ${child.pid}).`);
 
@@ -404,6 +518,87 @@ async function startRoomInternal({ movie, adminId } = {}) {
   } finally {
     starting = false;
   }
+}
+
+function stopIdleReaper(session) {
+  if (session?.idleReaper) {
+    clearInterval(session.idleReaper);
+    session.idleReaper = null;
+  }
+}
+
+function startIdleReaper(session, config) {
+  stopIdleReaper(session);
+  const child = session.process;
+  let emptySince = null;
+  let terminating = false;
+
+  const monitor = setInterval(async () => {
+    if (terminating || activeSession !== session || !isProcessAlive(child)) {
+      stopIdleReaper(session);
+      return;
+    }
+
+    let viewers;
+    try {
+      const res = await axios.get(`http://127.0.0.1:${config.httpPort}/internal/health`, {
+        headers: { "X-Control-Secret": config.controlSecret },
+        timeout: HEALTH_TIMEOUT_MS,
+        proxy: false,
+      });
+      if (res.data && typeof res.data === "object" && Number.isFinite(Number(res.data.viewers))) {
+        viewers = Number(res.data.viewers);
+      }
+    } catch {
+      // If health cannot be read, do not terminate a room that may still be in use.
+      return;
+    }
+
+    if (viewers === undefined) return;
+
+    if (viewers > 0) {
+      emptySince = null;
+      return;
+    }
+
+    if (emptySince === null) {
+      emptySince = Date.now();
+      return;
+    }
+
+    const idleTimeoutMs = getWatchIdleTimeoutMs();
+    if (Date.now() - emptySince < idleTimeoutMs) return;
+
+    terminating = true;
+    stopIdleReaper(session);
+
+    if (!isProcessAlive(child)) return;
+
+    warn(
+      "WatchParty",
+      `[watch-party] Room stayed empty for ${idleTimeoutMs}ms without self-exiting; sending SIGTERM to pid ${child.pid}.`,
+    );
+
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Process already exited.
+    }
+
+    if (await waitForExit(child, IDLE_SIGTERM_WAIT_MS)) return;
+
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Process already exited.
+    }
+
+    warn("WatchParty", `[watch-party] Sent SIGKILL to idle pid ${child.pid} after ${IDLE_SIGTERM_WAIT_MS}ms.`);
+    await waitForExit(child, SIGKILL_WAIT_MS);
+  }, IDLE_POLL_INTERVAL_MS);
+
+  monitor.unref?.();
+  session.idleReaper = monitor;
 }
 
 /**
@@ -510,6 +705,7 @@ async function stopRoomInternal() {
   }
 
   if (activeSession === session) {
+    stopIdleReaper(session);
     activeSession = null;
   }
 

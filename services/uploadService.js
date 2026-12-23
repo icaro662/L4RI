@@ -63,6 +63,8 @@ export class UploadService {
   async init() {
     await this.store.init();
     await fs.mkdir(this.config.mediaDir, { recursive: true });
+    await fs.mkdir(this.pendingDir, { recursive: true });
+    await fs.mkdir(this.tmpDir, { recursive: true });
   }
 
   async getFilesystemStats() {
@@ -140,6 +142,19 @@ export class UploadService {
     if (exceedsCap || dipsIntoMargin) {
       throw new UploadError(
         `Not enough storage. The upload directory is capped at ${formatBytes(storage.uploadDirLimitBytes)} with ${formatBytes(storage.uploadDirUsedBytes)} used, and the host must keep ${formatBytes(storage.safetyMarginBytes)} free. Available now: ${formatBytes(storage.usableBytes)}.`,
+        { status: 507, code: "INSUFFICIENT_STORAGE" },
+      );
+    }
+  }
+
+  async assertHostSafetyMarginForUpload(remainingBytes) {
+    const expected = Math.max(0, Number(remainingBytes) || 0);
+    const { freeBytes } = await this.getFilesystemStats();
+    const safetyMarginBytes = this.config.safetyMarginBytes ?? 0;
+
+    if (freeBytes - expected < safetyMarginBytes) {
+      throw new UploadError(
+        `Not enough storage. The host must keep ${formatBytes(safetyMarginBytes)} free, and only ${formatBytes(Math.max(0, freeBytes - safetyMarginBytes))} is usable for the rest of this upload.`,
         { status: 507, code: "INSUFFICIENT_STORAGE" },
       );
     }
@@ -309,6 +324,10 @@ export class UploadService {
 
       const fail = (err) => {
         if (settled) return;
+        logError(
+          "Upload",
+          `Upload ${uploadId} failed (code=${err?.code ?? "UNKNOWN"}, status=${err?.status ?? "NA"}): ${err?.message || "unknown error"}`,
+        );
         settled = true;
         aborted = true;
         cleanupTimer();
@@ -454,7 +473,7 @@ export class UploadService {
         if (settled || aborted) return;
         try {
           const remainingBytes = Math.max(0, contentLength - byteCount);
-          await this.assertStorageForUpload(remainingBytes);
+          await this.assertHostSafetyMarginForUpload(remainingBytes);
         } catch (err) {
           if (err instanceof UploadError && err.code === "INSUFFICIENT_STORAGE" && !settled) {
             fail(err);

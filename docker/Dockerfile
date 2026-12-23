@@ -16,6 +16,7 @@ COPY package*.json ./
 
 RUN npm ci
 
+COPY lib/watchparty.jar /app/lib/watchparty.jar
 COPY . .
 
 CMD ["node", "index.js"]

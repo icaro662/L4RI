@@ -22,23 +22,31 @@ function sendUploadError(req, res, err) {
     res.setHeader("Retry-After", String(err.retryAfterSec));
   }
 
-  res.setHeader("Connection", "close");
-  res.once("finish", () => {
-    if (!req.complete) {
-      try {
-        req.destroy();
-      } catch {
-        // Ignore socket teardown errors.
-      }
-    }
-  });
-
   res.status(status).json({
     ok: false,
     code,
     message,
     retryAfterSec: known ? err.retryAfterSec || 0 : 0,
   });
+
+  // Drain an unfinished request body so the browser can read the JSON error
+  // response instead of hitting xhr.onerror from a mid-POST socket reset.
+  if (!req.complete && !req.destroyed) {
+    req.resume();
+    const drainTimer = setTimeout(() => {
+      if (!req.complete && !req.destroyed) {
+        try {
+          req.destroy();
+        } catch {
+          // Ignore socket teardown errors.
+        }
+      }
+    }, 10_000);
+    drainTimer.unref?.();
+    const clearDrainTimer = () => clearTimeout(drainTimer);
+    req.once("end", clearDrainTimer);
+    req.once("close", clearDrainTimer);
+  }
 }
 
 export function createUploadRouter({ config, store, uploadService, viewsDir }) {

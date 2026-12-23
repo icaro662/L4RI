@@ -1,8 +1,8 @@
 # ==============================================================================
-# Workflow: Deploy to Oracle
+# Workflow: Deploy to VPS
 # Builds the L4RI Docker image, pushes it to GHCR, and deploys it via SSH.
 # ==============================================================================
-name: Deploy to Oracle
+name: Deploy to VPS
 
 # ------------------------------------------------------------------------------
 # Triggers
@@ -18,7 +18,7 @@ on:
 # Prevents overlapping deployments from racing on the VPS.
 # ------------------------------------------------------------------------------
 concurrency:
-  group: deploy-oracle-${{ github.ref }}
+  group: deploy-vps-${{ github.ref }}
   cancel-in-progress: false
 
 # ------------------------------------------------------------------------------
@@ -131,7 +131,6 @@ jobs:
           WEB_TRUST_PROXY: ${{ vars.WEB_TRUST_PROXY }}
           MOVIES_VPS_PATH: ${{ vars.MOVIES_VPS_PATH }}
           UPLOADS_VPS_PATH: ${{ vars.UPLOADS_VPS_PATH }}
-          WATCHJAR_VPS_PATH: ${{ vars.WATCHJAR_VPS_PATH }}
         with:
           host: ${{ secrets.SERVER_IP }}
           username: ${{ secrets.SERVER_USER }}
@@ -146,7 +145,7 @@ jobs:
             UPLOAD_MIN_BYTES,UPLOAD_MAX_BYTES,UPLOAD_RESERVE_BYTES,UPLOAD_SAFETY_MARGIN_BYTES,
             UPLOAD_DEVICE_DAILY_LIMIT,UPLOAD_IP_DAILY_LIMIT,UPLOAD_MAX_CONCURRENT,
             WEB_COOKIE_SECURE,WEB_TRUST_PROXY,
-            MOVIES_VPS_PATH,UPLOADS_VPS_PATH,WATCHJAR_VPS_PATH
+            MOVIES_VPS_PATH,UPLOADS_VPS_PATH
           script: |
             set -euo pipefail
 
@@ -162,13 +161,8 @@ jobs:
             # ------------------------------------------------------------------
             MOVIES_PATH="${MOVIES_VPS_PATH:-/home/ubuntu/assets/movies}"
             UPLOADS_PATH="${UPLOADS_VPS_PATH:-/home/ubuntu/assets/uploads}"
-            WATCHJAR_PATH="${WATCHJAR_VPS_PATH:-/home/ubuntu/watchparty/watchparty.jar}"
 
             mkdir -p "$MOVIES_PATH" "$UPLOADS_PATH"
-            if [ ! -f "$WATCHJAR_PATH" ]; then
-              echo "Deployment failed: watch party jar not found at $WATCHJAR_PATH" >&2
-              exit 1
-            fi
 
             # ------------------------------------------------------------------
             # 3. Write runtime .env atomically with restricted permissions
@@ -188,7 +182,7 @@ jobs:
               printf 'TARGET_GUILD_ID=%s\n' "$TARGET_GUILD_ID"
               printf 'WATCH_HTTP_PORT=%s\n' "$WATCH_HTTP_PORT"
               printf 'WATCH_MEDIA_PORT=%s\n' "$WATCH_MEDIA_PORT"
-              printf 'WATCH_JAR_PATH=/app/watchparty.jar\n'
+              printf 'WATCH_JAR_PATH=/app/lib/watchparty.jar\n'
               printf 'WATCH_MEDIA_DIR=/movies\n'
               printf 'WATCH_PUBLIC_HOST=%s\n' "$WATCH_PUBLIC_HOST"
               printf 'WATCH_CONTROL_SECRET=%s\n' "$WATCH_CONTROL_SECRET"
@@ -207,7 +201,6 @@ jobs:
               printf 'WEB_TRUST_PROXY=%s\n' "$WEB_TRUST_PROXY"
               printf 'MOVIES_VPS_PATH=%s\n' "$MOVIES_PATH"
               printf 'UPLOADS_VPS_PATH=%s\n' "$UPLOADS_PATH"
-              printf 'WATCHJAR_VPS_PATH=%s\n' "$WATCHJAR_PATH"
             } > "$ENV_TMP"
 
             mv "$ENV_TMP" "$ENV_FILE"
