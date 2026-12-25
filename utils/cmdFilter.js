@@ -96,8 +96,8 @@ export async function handleCommand(
 
                   Watch party:\n
 
-                  !watch list - Lista os filmes disponíveis\n
-                  !watch start [filme] - Inicia uma watch party\n
+                  !watch list [página] - Lista os filmes disponíveis\n
+                  !watch start [número] - Inicia uma watch party\n
                   !watch status - Mostra o status da watch party\n
                   !watch stop - Encerra a watch party\n
                   Enviar filmes: ${getUploadUrl()}\n
