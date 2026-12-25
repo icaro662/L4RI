@@ -1,22 +1,20 @@
 /**
- * Persistent JSON-backed store for upload devices, IP rate limits, and the
+ * Persistent JSON-backed store for anonymous IP rate-limit buckets and the
  * movie validation queue. Writes are atomic and serialized.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { warn } from "../utils/logger.js";
+import { createOpaqueId, deriveIpKey } from "../web/privacy.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const HOUR_MS = 60 * 60 * 1000;
-const DEVICE_ATTEMPT_LIMIT = 10;
-const IP_ATTEMPT_LIMIT = 20;
 const COMPLETED_HISTORY_LIMIT = 500;
-const LAST_SEEN_PERSIST_INTERVAL_MS = 60 * 1000;
+const STATE_VERSION = 2;
 
 function emptyState() {
   return {
-    version: 1,
-    devices: {},
+    version: STATE_VERSION,
     ipBuckets: {},
     uploads: {},
   };
@@ -40,9 +38,74 @@ function retryAfterForLimit(timestamps, limit, now, windowMs) {
   return Math.max(1, Math.ceil((expiry - now) / 1000));
 }
 
+function normalizeUploadRecord(id, upload) {
+  if (!isPlainObject(upload)) return null;
+  const normalized = {
+    id: typeof upload.id === "string" && upload.id ? upload.id : id,
+    originalName: typeof upload.originalName === "string" ? upload.originalName : "",
+    storedName: typeof upload.storedName === "string" ? upload.storedName : "",
+    size: Number.isFinite(Number(upload.size)) ? Number(upload.size) : 0,
+    uploadedAt: typeof upload.uploadedAt === "string" ? upload.uploadedAt : new Date().toISOString(),
+    status: typeof upload.status === "string" ? upload.status : "pending",
+  };
+  if (typeof upload.approvedName === "string" && upload.approvedName) {
+    normalized.approvedName = upload.approvedName;
+  }
+  if (typeof upload.reviewedAt === "string" && upload.reviewedAt) {
+    normalized.reviewedAt = upload.reviewedAt;
+  }
+  return normalized;
+}
+
+function normalizeState(parsed, secret) {
+  const state = emptyState();
+  if (!isPlainObject(parsed)) return state;
+
+  if (isPlainObject(parsed.ipBuckets)) {
+    for (const [storedKey, bucket] of Object.entries(parsed.ipBuckets)) {
+      if (!isPlainObject(bucket)) continue;
+
+      // Version 1 keyed buckets directly by raw IP and stored the address in `ip`.
+      // Version 2 keys them by a keyed HMAC and exposes only a random public id.
+      const key = parsed.version === STATE_VERSION
+        && !bucket.ip
+        && /^[0-9a-f]{64}$/.test(storedKey)
+        ? storedKey
+        : deriveIpKey(storedKey, secret, "upload-rate-limit");
+      const timestamps = Array.isArray(bucket.uploadTimestamps)
+        ? bucket.uploadTimestamps.filter((timestamp) => Number.isFinite(timestamp))
+        : [];
+
+      const existing = state.ipBuckets[key];
+      if (!existing) {
+        state.ipBuckets[key] = {
+          id: typeof bucket.id === "string" && /^[0-9a-f]{8,64}$/.test(bucket.id)
+            ? bucket.id
+            : createOpaqueId(),
+          uploadTimestamps: [...timestamps],
+          bypass: Boolean(bucket.bypass),
+        };
+      } else {
+        existing.uploadTimestamps.push(...timestamps);
+        existing.bypass = existing.bypass || Boolean(bucket.bypass);
+      }
+    }
+  }
+
+  if (isPlainObject(parsed.uploads)) {
+    for (const [id, upload] of Object.entries(parsed.uploads)) {
+      const normalized = normalizeUploadRecord(id, upload);
+      if (normalized) state.uploads[id] = normalized;
+    }
+  }
+
+  return state;
+}
+
 export class UploadStore {
-  constructor({ uploadDir }) {
+  constructor({ uploadDir, sessionSecret = "" }) {
     this.uploadDir = uploadDir;
+    this.ipHashSecret = sessionSecret;
     this.statePath = path.join(uploadDir, "state.json");
     this.pendingDir = path.join(uploadDir, "pending");
     this.tmpDir = path.join(uploadDir, "tmp");
@@ -58,17 +121,22 @@ export class UploadStore {
     try {
       const raw = await fs.readFile(this.statePath, "utf8");
       const parsed = JSON.parse(raw);
-      this.state = normalizeState(parsed);
+      this.state = normalizeState(parsed, this.ipHashSecret);
+      if (JSON.stringify(parsed) !== JSON.stringify(this.state)) {
+        // Immediately overwrite legacy state so raw IPs and device identifiers do
+        // not remain on disk after migration.
+        await this.save();
+      }
     } catch (err) {
       if (err?.code !== "ENOENT") {
         warn("UploadStore", `Could not read upload state (${err?.code || err?.message || "parse error"}); starting fresh.`);
-        try {
-          await fs.rename(this.statePath, `${this.statePath}.corrupt-${Date.now()}`);
-        } catch {
-          // Ignore backup failure; the new state will overwrite on next save.
-        }
+        // Do not keep a backup copy of a file that may contain raw IP addresses.
+        await fs.rm(this.statePath, { force: true }).catch(() => {});
+        this.state = emptyState();
+        await this.save().catch(() => {});
+      } else {
+        this.state = emptyState();
       }
-      this.state = emptyState();
     }
 
     await this.cleanupTempDirectory();
@@ -99,152 +167,54 @@ export class UploadStore {
     await fs.rename(tempFile, this.statePath);
   }
 
-  ensureDeviceRecord(deviceId, ip, now) {
-    let device = this.state.devices[deviceId];
-    if (!device) {
-      device = {
-        id: deviceId,
-        firstSeen: now,
-        lastSeen: now,
-        lastIp: ip,
-        uploadTimestamps: [],
-        attemptTimestamps: [],
-        bypass: false,
-      };
-      this.state.devices[deviceId] = device;
-      return { device, changed: true };
-    }
-
-    let changed = false;
-    if (device.lastIp !== ip) {
-      device.lastIp = ip;
-      changed = true;
-    }
-    if (!Number.isFinite(device.lastSeen) || now - device.lastSeen >= LAST_SEEN_PERSIST_INTERVAL_MS) {
-      device.lastSeen = now;
-      changed = true;
-    }
-    device.lastIp = ip;
-    return { device, changed };
-  }
-
-  ensureIpBucketRecord(ip, now) {
-    let bucket = this.state.ipBuckets[ip];
+  ensureIpBucket(ipKey, now) {
+    let bucket = this.state.ipBuckets[ipKey];
     if (!bucket) {
       bucket = {
-        ip,
-        firstSeen: now,
-        lastSeen: now,
+        id: createOpaqueId(),
         uploadTimestamps: [],
-        attemptTimestamps: [],
         bypass: false,
       };
-      this.state.ipBuckets[ip] = bucket;
-      return bucket;
+      this.state.ipBuckets[ipKey] = bucket;
     }
-    bucket.lastSeen = now;
+    bucket.uploadTimestamps = pruneTimestamps(bucket.uploadTimestamps || [], now, DAY_MS);
     return bucket;
   }
 
-  async ensureDevice(deviceId, ip, now = Date.now()) {
-    const { changed } = this.ensureDeviceRecord(deviceId, ip, now);
-    if (changed) await this.save();
-  }
+  getRateLimitStatus(ipKey, now, config) {
+    const bucket = ipKey ? this.state.ipBuckets[ipKey] : null;
+    const uploads = bucket ? pruneTimestamps(bucket.uploadTimestamps || [], now, DAY_MS) : [];
+    if (bucket) bucket.uploadTimestamps = uploads;
 
-  getRateLimitStatus(deviceId, ip, now, config) {
-    const device = this.state.devices[deviceId];
-    const ipBucket = this.state.ipBuckets[ip];
-
-    const deviceUploads = device ? pruneTimestamps(device.uploadTimestamps || [], now, DAY_MS) : [];
-    const deviceAttempts = device ? pruneTimestamps(device.attemptTimestamps || [], now, HOUR_MS) : [];
-    const ipUploads = ipBucket ? pruneTimestamps(ipBucket.uploadTimestamps || [], now, DAY_MS) : [];
-    const ipAttempts = ipBucket ? pruneTimestamps(ipBucket.attemptTimestamps || [], now, HOUR_MS) : [];
-
-    if (device) {
-      device.uploadTimestamps = deviceUploads;
-      device.attemptTimestamps = deviceAttempts;
-    }
-    if (ipBucket) {
-      ipBucket.uploadTimestamps = ipUploads;
-      ipBucket.attemptTimestamps = ipAttempts;
-    }
-
-    const deviceBypass = Boolean(device?.bypass);
-    const ipBypass = Boolean(ipBucket?.bypass);
-    const blocks = [];
-
-    if (!deviceBypass && deviceUploads.length >= config.deviceDailyLimit) {
-      blocks.push({
-        reason: "device",
-        retryAfterSec: retryAfterForLimit(deviceUploads, config.deviceDailyLimit, now, DAY_MS),
-      });
-    }
-    if (!ipBypass && ipUploads.length >= config.ipDailyLimit) {
-      blocks.push({
-        reason: "ip",
-        retryAfterSec: retryAfterForLimit(ipUploads, config.ipDailyLimit, now, DAY_MS),
-      });
-    }
-    if (!deviceBypass && deviceAttempts.length >= DEVICE_ATTEMPT_LIMIT) {
-      blocks.push({
-        reason: "device_attempts",
-        retryAfterSec: retryAfterForLimit(deviceAttempts, DEVICE_ATTEMPT_LIMIT, now, HOUR_MS),
-      });
-    }
-    if (!ipBypass && ipAttempts.length >= IP_ATTEMPT_LIMIT) {
-      blocks.push({
-        reason: "ip_attempts",
-        retryAfterSec: retryAfterForLimit(ipAttempts, IP_ATTEMPT_LIMIT, now, HOUR_MS),
-      });
-    }
-
-    const primary = blocks.sort((a, b) => b.retryAfterSec - a.retryAfterSec)[0];
+    const bypass = Boolean(bucket?.bypass);
+    const blocked = !bypass && uploads.length >= config.ipDailyLimit;
+    const retryAfterSec = blocked
+      ? retryAfterForLimit(uploads, config.ipDailyLimit, now, DAY_MS)
+      : 0;
 
     return {
-      allowed: blocks.length === 0,
-      reason: primary?.reason || null,
-      retryAfterSec: primary?.retryAfterSec || 0,
-      device: {
-        uploads: deviceUploads.length,
-        attempts: deviceAttempts.length,
-        uploadLimit: config.deviceDailyLimit,
-        attemptLimit: DEVICE_ATTEMPT_LIMIT,
-        bypass: deviceBypass,
-      },
+      allowed: !blocked,
+      reason: blocked ? "ip" : null,
+      retryAfterSec,
       ip: {
-        uploads: ipUploads.length,
-        attempts: ipAttempts.length,
+        uploads: uploads.length,
         uploadLimit: config.ipDailyLimit,
-        attemptLimit: IP_ATTEMPT_LIMIT,
-        bypass: ipBypass,
+        bypass,
       },
     };
   }
 
-  recordUploadSuccess({ deviceId, ip, upload, now = Date.now() }) {
-    const { device } = this.ensureDeviceRecord(deviceId, ip, now);
-    const bucket = this.ensureIpBucketRecord(ip, now);
-
-    device.uploadTimestamps = pruneTimestamps(device.uploadTimestamps || [], now, DAY_MS);
-    device.uploadTimestamps.push(now);
-    device.attemptTimestamps = pruneTimestamps(device.attemptTimestamps || [], now, HOUR_MS);
-
-    bucket.uploadTimestamps = pruneTimestamps(bucket.uploadTimestamps || [], now, DAY_MS);
+  recordUploadSuccess({ ipKey, uploads, upload, now = Date.now() }) {
+    if (!ipKey) throw new Error("An anonymous IP key is required to record an upload.");
+    const bucket = this.ensureIpBucket(ipKey, now);
     bucket.uploadTimestamps.push(now);
-    bucket.attemptTimestamps = pruneTimestamps(bucket.attemptTimestamps || [], now, HOUR_MS);
 
-    this.state.uploads[upload.id] = { ...upload };
+    const records = Array.isArray(uploads) ? uploads : upload ? [upload] : [];
+    for (const record of records) {
+      const normalized = normalizeUploadRecord(record.id, record);
+      if (normalized) this.state.uploads[normalized.id] = normalized;
+    }
     this.trimCompletedHistory();
-  }
-
-  recordAttempt(deviceId, ip, now = Date.now()) {
-    const { device } = this.ensureDeviceRecord(deviceId, ip, now);
-    const bucket = this.ensureIpBucketRecord(ip, now);
-
-    device.attemptTimestamps = pruneTimestamps(device.attemptTimestamps || [], now, HOUR_MS);
-    device.attemptTimestamps.push(now);
-    bucket.attemptTimestamps = pruneTimestamps(bucket.attemptTimestamps || [], now, HOUR_MS);
-    bucket.attemptTimestamps.push(now);
   }
 
   trimCompletedHistory() {
@@ -278,87 +248,47 @@ export class UploadStore {
   listRateLimited(config, now = Date.now()) {
     const rows = [];
 
-    for (const device of Object.values(this.state.devices)) {
-      device.uploadTimestamps = pruneTimestamps(device.uploadTimestamps || [], now, DAY_MS);
-      device.attemptTimestamps = pruneTimestamps(device.attemptTimestamps || [], now, HOUR_MS);
-      const uploads = device.uploadTimestamps.length;
-      const attempts = device.attemptTimestamps.length;
-      const limitedByUploads = uploads >= config.deviceDailyLimit;
-      const limitedByAttempts = attempts >= DEVICE_ATTEMPT_LIMIT;
-      const retryAfterSec = Math.max(
-        limitedByUploads ? retryAfterForLimit(device.uploadTimestamps, config.deviceDailyLimit, now, DAY_MS) : 0,
-        limitedByAttempts ? retryAfterForLimit(device.attemptTimestamps, DEVICE_ATTEMPT_LIMIT, now, HOUR_MS) : 0,
-      );
-
-      if (limitedByUploads || limitedByAttempts || device.bypass) {
-        rows.push({
-          kind: "device",
-          id: device.id,
-          lastIp: device.lastIp || null,
-          lastSeen: device.lastSeen || null,
-          uploads,
-          attempts,
-          uploadLimit: config.deviceDailyLimit,
-          attemptLimit: DEVICE_ATTEMPT_LIMIT,
-          bypass: Boolean(device.bypass),
-          limited: (limitedByUploads || limitedByAttempts) && !device.bypass,
-          retryAfterSec: device.bypass ? 0 : retryAfterSec,
-        });
-      }
-    }
-
     for (const bucket of Object.values(this.state.ipBuckets)) {
       bucket.uploadTimestamps = pruneTimestamps(bucket.uploadTimestamps || [], now, DAY_MS);
-      bucket.attemptTimestamps = pruneTimestamps(bucket.attemptTimestamps || [], now, HOUR_MS);
       const uploads = bucket.uploadTimestamps.length;
-      const attempts = bucket.attemptTimestamps.length;
       const limitedByUploads = uploads >= config.ipDailyLimit;
-      const limitedByAttempts = attempts >= IP_ATTEMPT_LIMIT;
-      const retryAfterSec = Math.max(
-        limitedByUploads ? retryAfterForLimit(bucket.uploadTimestamps, config.ipDailyLimit, now, DAY_MS) : 0,
-        limitedByAttempts ? retryAfterForLimit(bucket.attemptTimestamps, IP_ATTEMPT_LIMIT, now, HOUR_MS) : 0,
-      );
+      const retryAfterSec = limitedByUploads
+        ? retryAfterForLimit(bucket.uploadTimestamps, config.ipDailyLimit, now, DAY_MS)
+        : 0;
+      const bypass = Boolean(bucket.bypass);
 
-      if (limitedByUploads || limitedByAttempts || bucket.bypass) {
-        rows.push({
-          kind: "ip",
-          id: bucket.ip,
-          lastIp: bucket.ip,
-          lastSeen: bucket.lastSeen || null,
-          uploads,
-          attempts,
-          uploadLimit: config.ipDailyLimit,
-          attemptLimit: IP_ATTEMPT_LIMIT,
-          bypass: Boolean(bucket.bypass),
-          limited: (limitedByUploads || limitedByAttempts) && !bucket.bypass,
-          retryAfterSec: bucket.bypass ? 0 : retryAfterSec,
-        });
-      }
+      if (uploads === 0 && !bypass) continue;
+
+      rows.push({
+        id: bucket.id,
+        uploads,
+        uploadLimit: config.ipDailyLimit,
+        bypass,
+        limited: limitedByUploads && !bypass,
+        retryAfterSec: bypass ? 0 : retryAfterSec,
+      });
     }
 
     return rows.sort((a, b) => Number(b.limited) - Number(a.limited));
   }
 
-  updateRateLimit(kind, id, action, now = Date.now()) {
-    let target = null;
-
-    if (kind === "device") {
-      target = this.state.devices[id];
-    } else if (kind === "ip") {
-      target = this.state.ipBuckets[id];
-    } else {
-      return null;
+  findIpBucketKey(publicId) {
+    for (const [key, bucket] of Object.entries(this.state.ipBuckets)) {
+      if (bucket.id === publicId) return key;
     }
+    return null;
+  }
 
-    if (!target) return null;
+  updateRateLimit(publicId, action, now = Date.now()) {
+    const key = this.findIpBucketKey(publicId);
+    if (!key) return null;
+    const target = this.state.ipBuckets[key];
 
     if (action === "reset") {
       target.uploadTimestamps = [];
-      target.attemptTimestamps = [];
     } else if (action === "unlimit") {
       target.bypass = true;
       target.uploadTimestamps = [];
-      target.attemptTimestamps = [];
     } else if (action === "restore") {
       target.bypass = false;
     } else {
@@ -368,47 +298,4 @@ export class UploadStore {
     target.updatedAt = now;
     return target;
   }
-}
-
-function normalizeState(parsed) {
-  const state = emptyState();
-  if (!isPlainObject(parsed)) return state;
-
-  if (isPlainObject(parsed.devices)) {
-    for (const [id, device] of Object.entries(parsed.devices)) {
-      if (!isPlainObject(device)) continue;
-      state.devices[id] = {
-        id,
-        firstSeen: Number(device.firstSeen) || Date.now(),
-        lastSeen: Number(device.lastSeen) || Date.now(),
-        lastIp: typeof device.lastIp === "string" ? device.lastIp : null,
-        uploadTimestamps: Array.isArray(device.uploadTimestamps) ? device.uploadTimestamps : [],
-        attemptTimestamps: Array.isArray(device.attemptTimestamps) ? device.attemptTimestamps : [],
-        bypass: Boolean(device.bypass),
-      };
-    }
-  }
-
-  if (isPlainObject(parsed.ipBuckets)) {
-    for (const [ip, bucket] of Object.entries(parsed.ipBuckets)) {
-      if (!isPlainObject(bucket)) continue;
-      state.ipBuckets[ip] = {
-        ip,
-        firstSeen: Number(bucket.firstSeen) || Date.now(),
-        lastSeen: Number(bucket.lastSeen) || Date.now(),
-        uploadTimestamps: Array.isArray(bucket.uploadTimestamps) ? bucket.uploadTimestamps : [],
-        attemptTimestamps: Array.isArray(bucket.attemptTimestamps) ? bucket.attemptTimestamps : [],
-        bypass: Boolean(bucket.bypass),
-      };
-    }
-  }
-
-  if (isPlainObject(parsed.uploads)) {
-    for (const [id, upload] of Object.entries(parsed.uploads)) {
-      if (!isPlainObject(upload)) continue;
-      state.uploads[id] = upload;
-    }
-  }
-
-  return state;
 }

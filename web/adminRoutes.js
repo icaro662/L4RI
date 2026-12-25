@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { error as logError } from "../utils/logger.js";
 import { getClientIp, escapeHtml } from "./httpUtils.js";
-import { maskIp, rateLimitPublicId } from "./privacy.js";
+import { deriveIpKey } from "./privacy.js";
 import { asyncHandler } from "./uploadRoutes.js";
 import {
   getActiveAdminUrl,
@@ -66,43 +66,27 @@ function requireCsrf(auth) {
 }
 
 function serializeUpload(upload) {
-  const { ip, ...rest } = upload;
   return {
-    ...rest,
-    maskedIp: ip ? maskIp(ip) : null,
+    id: upload.id,
+    originalName: upload.originalName,
+    size: upload.size,
+    status: upload.status,
+    uploadedAt: upload.uploadedAt,
+    approvedName: upload.approvedName,
+    reviewedAt: upload.reviewedAt,
   };
 }
 
-function serializeRateLimit(entry, config) {
-  const maskedIp = entry.lastIp ? maskIp(entry.lastIp) : null;
-  const label = entry.kind === "device"
-    ? `Device ${String(entry.id || "").slice(0, 12)}…`
-    : maskedIp;
-
+function serializeRateLimit(entry) {
   return {
-    kind: entry.kind,
-    id: rateLimitPublicId(entry.kind, entry.id, config.sessionSecret),
-    label,
-    maskedIp,
-    lastSeen: entry.lastSeen,
+    id: entry.id,
+    label: `Anonymous IP #${String(entry.id).slice(0, 8)}`,
     uploads: entry.uploads,
-    attempts: entry.attempts,
     uploadLimit: entry.uploadLimit,
-    attemptLimit: entry.attemptLimit,
     bypass: entry.bypass,
     limited: entry.limited,
     retryAfterSec: entry.retryAfterSec,
   };
-}
-
-function resolveRateLimitTarget(store, kind, publicId, config) {
-  const collection = kind === "device" ? store.state.devices : store.state.ipBuckets;
-  for (const rawId of Object.keys(collection)) {
-    if (rateLimitPublicId(kind, rawId, config.sessionSecret) === publicId) {
-      return rawId;
-    }
-  }
-  return null;
 }
 
 async function renderLoginPage(res, viewsDir, { status = 200, error = "" } = {}) {
@@ -123,9 +107,9 @@ export function createAdminRouter({ config, auth, store, uploadService, viewsDir
   }));
 
   router.post("/admin/login", asyncHandler(async (req, res) => {
-    const ip = getClientIp(req);
+    const ipKey = deriveIpKey(getClientIp(req), config.sessionSecret, "admin-login");
     const now = Date.now();
-    const block = auth.getLoginBlock(ip, now);
+    const block = auth.getLoginBlock(ipKey, now);
 
     if (block) {
       res.setHeader("Retry-After", String(block.retryAfterSec));
@@ -137,11 +121,11 @@ export function createAdminRouter({ config, auth, store, uploadService, viewsDir
 
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     if (!auth.passwordMatches(password)) {
-      auth.recordLoginFailure(ip, now);
+      auth.recordLoginFailure(ipKey, now);
       return renderLoginPage(res, viewsDir, { status: 401, error: "Incorrect password." });
     }
 
-    auth.clearLoginFailures(ip);
+    auth.clearLoginFailures(ipKey);
     const session = auth.createSession(now);
     res.set("Set-Cookie", session.cookie);
     return res.redirect(303, "/admin");
@@ -178,7 +162,6 @@ export function createAdminRouter({ config, auth, store, uploadService, viewsDir
         maxBytes: config.maxBytes,
         reserveBytes: config.reserveBytes,
         safetyMarginBytes: config.safetyMarginBytes,
-        deviceDailyLimit: config.deviceDailyLimit,
         ipDailyLimit: config.ipDailyLimit,
       },
       status: status.running
@@ -266,21 +249,15 @@ export function createAdminRouter({ config, auth, store, uploadService, viewsDir
     res.json({ ok: true, upload });
   }));
 
-  router.post("/admin/api/rate-limits/:kind/:id", apiAuth, csrf, asyncHandler(async (req, res) => {
-    const kind = String(req.params.kind || "");
+  router.post("/admin/api/rate-limits/:id", apiAuth, csrf, asyncHandler(async (req, res) => {
     const id = String(req.params.id || "");
     const action = String(req.body?.action || "");
 
-    if (!["device", "ip"].includes(kind) || !["reset", "unlimit", "restore"].includes(action)) {
+    if (!["reset", "unlimit", "restore"].includes(action)) {
       return res.status(400).json({ ok: false, error: "Invalid rate-limit action." });
     }
 
-    const rawId = resolveRateLimitTarget(store, kind, id, config);
-    if (!rawId) {
-      return res.status(404).json({ ok: false, error: "Rate-limit entry not found." });
-    }
-
-    const target = store.updateRateLimit(kind, rawId, action, Date.now());
+    const target = store.updateRateLimit(id, action, Date.now());
     if (!target) {
       return res.status(404).json({ ok: false, error: "Rate-limit entry not found." });
     }
@@ -288,7 +265,7 @@ export function createAdminRouter({ config, auth, store, uploadService, viewsDir
     await store.save();
     res.json({
       ok: true,
-      rateLimits: store.listRateLimited(config).map((entry) => serializeRateLimit(entry, config)),
+      rateLimits: store.listRateLimited(config).map((entry) => serializeRateLimit(entry)),
     });
   }));
 

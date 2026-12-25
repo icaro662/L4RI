@@ -10,6 +10,7 @@ import Busboy from "busboy";
 import { error as logError, log } from "../utils/logger.js";
 
 const MAX_MULTIPART_OVERHEAD = 1024 * 1024;
+const DEFAULT_MAX_FILES = 3;
 const STORAGE_CHECK_INTERVAL_MS = 2000;
 const ALLOWED_MIME_TYPES = new Set([
   "",
@@ -171,16 +172,11 @@ export class UploadService {
       });
     }
 
-    if (contentLength < this.config.minBytes) {
+    const maxFiles = this.config.maxFiles ?? DEFAULT_MAX_FILES;
+    const maxRequestBytes = maxFiles * this.config.maxBytes + MAX_MULTIPART_OVERHEAD;
+    if (contentLength > maxRequestBytes) {
       throw new UploadError(
-        `File is too small. Minimum size is ${formatBytes(this.config.minBytes)}.`,
-        { status: 413, code: "FILE_TOO_SMALL" },
-      );
-    }
-
-    if (contentLength > this.config.maxBytes + MAX_MULTIPART_OVERHEAD) {
-      throw new UploadError(
-        `File is too large. Maximum size is ${formatBytes(this.config.maxBytes)}.`,
+        `The upload batch is too large. Each file may be at most ${formatBytes(this.config.maxBytes)}, with up to ${maxFiles} files per upload.`,
         { status: 413, code: "FILE_TOO_LARGE" },
       );
     }
@@ -188,9 +184,24 @@ export class UploadService {
     return contentLength;
   }
 
-  async receiveUpload(req, { deviceId, ip, userAgent }) {
+  _assertFileSize(size, originalName) {
+    if (size < this.config.minBytes) {
+      throw new UploadError(
+        `${originalName}: File is too small. Minimum size is ${formatBytes(this.config.minBytes)}.`,
+        { status: 413, code: "FILE_TOO_SMALL" },
+      );
+    }
+    if (size > this.config.maxBytes) {
+      throw new UploadError(
+        `${originalName}: File is too large. Maximum size is ${formatBytes(this.config.maxBytes)}.`,
+        { status: 413, code: "FILE_TOO_LARGE" },
+      );
+    }
+  }
+
+  async receiveUpload(req, { ipKey }) {
     const now = Date.now();
-    const rateLimit = this.store.getRateLimitStatus(deviceId, ip, now, this.config);
+    const rateLimit = this.store.getRateLimitStatus(ipKey, now, this.config);
 
     if (!rateLimit.allowed) {
       const minutes = Math.max(1, Math.ceil(rateLimit.retryAfterSec / 60));
@@ -218,100 +229,91 @@ export class UploadService {
       });
     }
 
-    const uploadId = `${Date.now()}-${randomBytes(8).toString("hex")}`;
-    const tempPath = path.join(this.tmpDir, `${uploadId}.part`);
-    const pendingName = `${uploadId}.mp4`;
-    const pendingPath = path.join(this.pendingDir, pendingName);
-
-    this.activeUploads.set(uploadId, {
-      id: uploadId,
-      deviceId,
-      ip,
-      originalName: null,
-      bytes: 0,
+    const batchId = `${Date.now()}-${randomBytes(8).toString("hex")}`;
+    const batch = {
+      id: batchId,
       startedAt: now,
       req,
-    });
+      files: [],
+    };
+    this.activeUploads.set(batchId, batch);
 
-    let movedToPending = false;
+    const movedToPending = [];
+    let tempFiles = [];
+    let pendingFiles = [];
 
     try {
-      await this.assertStorageForUpload(contentLength);
+      const payloadUpperBound = Math.max(0, contentLength - MAX_MULTIPART_OVERHEAD);
+      await this.assertStorageForUpload(payloadUpperBound);
 
-      const { originalName, size } = await this._streamMultipart(req, {
-        uploadId,
-        tempPath,
-        contentLength,
-      });
-
-      if (size < this.config.minBytes) {
-        throw new UploadError(
-          `File is too small. Minimum size is ${formatBytes(this.config.minBytes)}.`,
-          { status: 413, code: "FILE_TOO_SMALL" },
-        );
+      const received = await this._streamMultipart(req, { batch, contentLength });
+      tempFiles = received;
+      if (received.length === 0) {
+        throw new UploadError("No file was provided.", { status: 400, code: "MISSING_FILE" });
       }
-      if (size > this.config.maxBytes) {
-        throw new UploadError(
-          `File is too large. Maximum size is ${formatBytes(this.config.maxBytes)}.`,
-          { status: 413, code: "FILE_TOO_LARGE" },
-        );
+      const maxFiles = this.config.maxFiles ?? DEFAULT_MAX_FILES;
+      if (received.length > maxFiles) {
+        throw new UploadError(`At most ${maxFiles} files can be uploaded at once.`, {
+          status: 400,
+          code: "TOO_MANY_FILES",
+        });
       }
 
-      await this.assertMp4Signature(tempPath);
-
-      await this.assertStorageForUpload(0);
-
-      await fs.rename(tempPath, pendingPath);
-      movedToPending = true;
-
-      const upload = {
-        id: uploadId,
-        originalName,
-        storedName: pendingName,
-        size,
-        deviceId,
-        ip,
-        userAgent: String(userAgent || "").slice(0, 300),
-        uploadedAt: new Date().toISOString(),
-        status: "pending",
-      };
-
-      this.store.recordUploadSuccess({ deviceId, ip, upload, now: Date.now() });
-      await this.store.save();
-
-      log("Upload", `Queued "${originalName}" (${formatBytes(size)}) for admin validation.`);
-      return upload;
-    } catch (err) {
-      if (movedToPending) {
-        await fs.unlink(pendingPath).catch(() => {});
-      }
-
-      if (err instanceof UploadError && VALIDATION_ERROR_CODES.has(err.code)) {
+      for (const entry of received) {
+        this._assertFileSize(entry.size, entry.originalName);
         try {
-          this.store.recordAttempt(deviceId, ip, Date.now());
-          await this.store.save();
-        } catch {
-          // Validation errors should still reach the caller if persistence fails.
+          await this.assertMp4Signature(entry.tempPath);
+        } catch (err) {
+          if (err instanceof UploadError) err.message = `${entry.originalName}: ${err.message}`;
+          throw err;
         }
       }
 
+      await this.assertStorageForUpload(0);
+
+      for (const entry of received) {
+        await fs.rename(entry.tempPath, entry.pendingPath);
+        movedToPending.push({ ...entry, moved: true });
+      }
+
+      pendingFiles = received.map((entry) => ({
+        id: entry.id,
+        originalName: entry.originalName,
+        storedName: entry.pendingName,
+        size: entry.size,
+        uploadedAt: new Date().toISOString(),
+        status: "pending",
+      }));
+
+      this.store.recordUploadSuccess({ ipKey, uploads: pendingFiles, now: Date.now() });
+      await this.store.save();
+
+      for (const upload of pendingFiles) {
+        log("Upload", `Queued "${upload.originalName}" (${formatBytes(upload.size)}) for admin validation.`);
+      }
+      return pendingFiles;
+    } catch (err) {
+      for (const entry of movedToPending) {
+        await fs.unlink(entry.pendingPath).catch(() => {});
+      }
+      for (const entry of tempFiles) {
+        await fs.unlink(entry.tempPath).catch(() => {});
+      }
       throw err;
     } finally {
-      this.activeUploads.delete(uploadId);
-      await fs.unlink(tempPath).catch(() => {});
+      this.activeUploads.delete(batchId);
     }
   }
 
-  _streamMultipart(req, { uploadId, tempPath, contentLength }) {
+  _streamMultipart(req, { batch, contentLength }) {
+    const maxFiles = this.config.maxFiles ?? DEFAULT_MAX_FILES;
     return new Promise((resolve, reject) => {
       let settled = false;
       let aborted = false;
       let busboy;
-      let writeStream = null;
-      let fileReceived = false;
-      let originalName = "";
-      let byteCount = 0;
-      let writeFinished = false;
+      const files = [];
+      const filePromises = [];
+      const writeStreams = [];
       let busboyClosed = false;
       let storageTimer = null;
 
@@ -322,21 +324,25 @@ export class UploadService {
         }
       };
 
+      const cleanupTempFiles = () => Promise.allSettled(files.map((entry) => fs.unlink(entry.tempPath)));
+
       const fail = (err) => {
         if (settled) return;
-        logError(
-          "Upload",
-          `Upload ${uploadId} failed (code=${err?.code ?? "UNKNOWN"}, status=${err?.status ?? "NA"}): ${err?.message || "unknown error"}`,
-        );
         settled = true;
         aborted = true;
         cleanupTimer();
+        logError(
+          "Upload",
+          `Upload batch ${batch.id} failed (code=${err?.code ?? "UNKNOWN"}, status=${err?.status ?? "NA"}): ${err?.message || "unknown error"}`,
+        );
 
-        if (writeStream && !writeStream.destroyed) {
-          try {
-            writeStream.destroy();
-          } catch {
-            // Ignore stream teardown errors.
+        for (const stream of writeStreams) {
+          if (stream && !stream.destroyed) {
+            try {
+              stream.destroy();
+            } catch {
+              // Ignore stream teardown errors.
+            }
           }
         }
 
@@ -346,25 +352,17 @@ export class UploadService {
           // Ignore unpipe errors.
         }
 
-        reject(err);
-      };
-
-      const maybeResolve = () => {
-        if (settled || aborted) return;
-        if (!fileReceived || !writeFinished || !busboyClosed) return;
-        settled = true;
-        cleanupTimer();
-        resolve({ originalName, size: byteCount });
+        cleanupTempFiles().finally(() => reject(err));
       };
 
       try {
         busboy = Busboy({
           headers: req.headers,
           limits: {
-            files: 1,
+            files: maxFiles,
             fileSize: this.config.maxBytes,
             fields: 5,
-            parts: 8,
+            parts: maxFiles + 5,
           },
           defParamCharset: "utf8",
         });
@@ -382,7 +380,7 @@ export class UploadService {
       });
       busboy.on("error", () => fail(new UploadError("Invalid multipart upload.", { status: 400, code: "INVALID_MULTIPART" })));
 
-      busboy.on("filesLimit", () => fail(new UploadError("Only one file can be uploaded at a time.", {
+      busboy.on("filesLimit", () => fail(new UploadError(`At most ${maxFiles} files can be uploaded at once.`, {
         status: 400,
         code: "TOO_MANY_FILES",
       })));
@@ -401,26 +399,16 @@ export class UploadService {
           return;
         }
 
-        if (fieldName !== "file") {
+        if (fieldName !== "file" && fieldName !== "files") {
           file.resume();
-          fail(new UploadError('Expected the video in a field named "file".', {
+          fail(new UploadError('Expected videos in fields named "files".', {
             status: 400,
             code: "INVALID_FILE_FIELD",
           }));
           return;
         }
 
-        if (fileReceived) {
-          file.resume();
-          fail(new UploadError("Only one file can be uploaded at a time.", {
-            status: 400,
-            code: "TOO_MANY_FILES",
-          }));
-          return;
-        }
-
-        fileReceived = true;
-
+        let originalName;
         try {
           originalName = this._sanitizeClientFilename(info.filename);
           this._validateMimeType(info.mimeType);
@@ -430,21 +418,51 @@ export class UploadService {
           return;
         }
 
-        const active = this.activeUploads.get(uploadId);
-        if (active) active.originalName = originalName;
+        if (files.length >= maxFiles) {
+          file.resume();
+          fail(new UploadError(`At most ${maxFiles} files can be uploaded at once.`, {
+            status: 400,
+            code: "TOO_MANY_FILES",
+          }));
+          return;
+        }
 
-        writeStream = createWriteStream(tempPath, { flags: "wx" });
-        writeStream.on("error", () => fail(new UploadError("Could not write the uploaded file.", {
-          status: 500,
-          code: "WRITE_FAILED",
-        })));
-        writeStream.on("finish", () => {
-          writeFinished = true;
-          maybeResolve();
+        const id = `${Date.now()}-${randomBytes(8).toString("hex")}`;
+        const tempPath = path.join(this.tmpDir, `${id}.part`);
+        const pendingName = `${id}.mp4`;
+        const entry = {
+          id,
+          originalName,
+          size: 0,
+          tempPath,
+          pendingName,
+          pendingPath: path.join(this.pendingDir, pendingName),
+        };
+        files.push(entry);
+        batch.files.push({
+          id,
+          originalName,
+          bytes: 0,
+          startedAt: Date.now(),
         });
 
+        const writeStream = createWriteStream(tempPath, { flags: "wx" });
+        writeStreams.push(writeStream);
+        const writeDone = new Promise((resolveWrite, rejectWrite) => {
+          writeStream.on("error", () => {
+            const err = new UploadError(`${originalName}: Could not write the uploaded file.`, {
+              status: 500,
+              code: "WRITE_FAILED",
+            });
+            rejectWrite(err);
+            fail(err);
+          });
+          writeStream.on("finish", resolveWrite);
+        });
+        filePromises.push(writeDone);
+
         file.on("limit", () => fail(new UploadError(
-          `File is too large. Maximum size is ${formatBytes(this.config.maxBytes)}.`,
+          `${originalName}: File is too large. Maximum size is ${formatBytes(this.config.maxBytes)}.`,
           { status: 413, code: "FILE_TOO_LARGE" },
         )));
         file.on("error", () => fail(new UploadError("Upload was interrupted.", {
@@ -452,34 +470,43 @@ export class UploadService {
           code: "UPLOAD_ABORTED",
         })));
         file.on("data", (chunk) => {
-          byteCount += chunk.length;
-          const activeUpload = this.activeUploads.get(uploadId);
-          if (activeUpload) activeUpload.bytes = byteCount;
+          entry.size += chunk.length;
+          const active = batch.files.find((item) => item.id === id);
+          if (active) active.bytes = entry.size;
         });
 
         file.pipe(writeStream);
       });
 
-      busboy.on("close", () => {
+      busboy.on("close", async () => {
         busboyClosed = true;
-        if (!fileReceived) {
+        if (settled) return;
+        if (files.length === 0) {
           fail(new UploadError("No file was provided.", { status: 400, code: "MISSING_FILE" }));
           return;
         }
-        maybeResolve();
+        try {
+          const pending = filePromises.map((promise) => promise.catch((err) => { throw err; }));
+          await Promise.all(pending);
+          if (settled || aborted) return;
+          settled = true;
+          cleanupTimer();
+          resolve(files);
+        } catch (err) {
+          fail(err);
+        }
       });
 
       storageTimer = setInterval(async () => {
         if (settled || aborted) return;
         try {
-          const remainingBytes = Math.max(0, contentLength - byteCount);
+          const receivedBytes = files.reduce((total, entry) => total + entry.size, 0);
+          const remainingBytes = Math.max(0, contentLength - receivedBytes);
           await this.assertHostSafetyMarginForUpload(remainingBytes);
         } catch (err) {
           if (err instanceof UploadError && err.code === "INSUFFICIENT_STORAGE" && !settled) {
             fail(err);
-            return;
           }
-          // Ignore transient statfs failures; the final check still applies.
         }
       }, STORAGE_CHECK_INTERVAL_MS);
 
@@ -684,13 +711,18 @@ export class UploadService {
   }
 
   getActiveUploads() {
-    return Array.from(this.activeUploads.values()).map((upload) => ({
-      id: upload.id,
-      deviceId: upload.deviceId,
-      originalName: upload.originalName,
-      bytes: upload.bytes,
-      startedAt: upload.startedAt,
-    }));
+    const active = [];
+    for (const batch of this.activeUploads.values()) {
+      for (const file of batch.files || []) {
+        active.push({
+          id: file.id,
+          originalName: file.originalName,
+          bytes: file.bytes,
+          startedAt: file.startedAt || batch.startedAt,
+        });
+      }
+    }
+    return active.sort((a, b) => a.startedAt - b.startedAt);
   }
 
   abortAllUploads() {

@@ -1,7 +1,8 @@
 import express from "express";
 import path from "node:path";
 import { UploadError } from "../services/uploadService.js";
-import { deviceMiddleware } from "./device.js";
+import { getClientIp } from "./httpUtils.js";
+import { deriveIpKey } from "./privacy.js";
 
 function asyncHandler(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -51,15 +52,21 @@ function sendUploadError(req, res, err) {
 
 export function createUploadRouter({ config, store, uploadService, viewsDir }) {
   const router = express.Router();
-  const ensureDevice = deviceMiddleware({ config, store });
 
-  router.get("/upload", ensureDevice, (req, res) => {
+  router.use((req, res, next) => {
+    // The raw address exists only for this request. All persistence and admin
+    // operations use the keyed anonymous bucket derived below.
+    req.ipKey = deriveIpKey(getClientIp(req), config.sessionSecret, "upload-rate-limit");
+    next();
+  });
+
+  router.get("/upload", (req, res) => {
     res.set("Cache-Control", "no-store");
     res.sendFile(path.join(viewsDir, "upload.html"));
   });
 
-  router.get("/api/upload/status", ensureDevice, asyncHandler(async (req, res) => {
-    const rateLimit = store.getRateLimitStatus(req.deviceId, req.clientIp, Date.now(), config);
+  router.get("/api/upload/status", asyncHandler(async (req, res) => {
+    const rateLimit = store.getRateLimitStatus(req.ipKey, Date.now(), config);
     let storage = null;
 
     try {
@@ -71,6 +78,7 @@ export function createUploadRouter({ config, store, uploadService, viewsDir }) {
     res.set("Cache-Control", "no-store").json({
       minBytes: config.minBytes,
       maxBytes: config.maxBytes,
+      maxFiles: config.maxFiles || 3,
       reserveBytes: config.reserveBytes,
       safetyMarginBytes: config.safetyMarginBytes,
       storage,
@@ -82,23 +90,21 @@ export function createUploadRouter({ config, store, uploadService, viewsDir }) {
     });
   }));
 
-  router.post("/api/upload", ensureDevice, async (req, res) => {
+  router.post("/api/upload", async (req, res) => {
     try {
-      const upload = await uploadService.receiveUpload(req, {
-        deviceId: req.deviceId,
-        ip: req.clientIp,
-        userAgent: req.get("user-agent"),
+      const uploads = await uploadService.receiveUpload(req, {
+        ipKey: req.ipKey,
       });
 
       res.status(201).json({
         ok: true,
-        upload: {
+        uploads: uploads.map((upload) => ({
           id: upload.id,
           originalName: upload.originalName,
           size: upload.size,
           status: upload.status,
           uploadedAt: upload.uploadedAt,
-        },
+        })),
       });
     } catch (err) {
       sendUploadError(req, res, err);
