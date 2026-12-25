@@ -174,8 +174,12 @@ function renderMovies() {
       <td>${escapeHtml(formatBytes(movie.size))}</td>
       <td>${escapeHtml(formatDate(movie.modifiedAt))}</td>
       <td>
-        <button class="button small danger-outline" type="button" data-action="delete-movie"
-          data-movie="${escapeHtml(movie.name)}" ${movie.active ? "disabled" : ""}>Delete</button>
+        <div class="button-row">
+          <button class="button small" type="button" data-action="rename-movie"
+            data-movie="${escapeHtml(movie.name)}" ${movie.active ? "disabled" : ""}>Rename</button>
+          <button class="button small danger-outline" type="button" data-action="delete-movie"
+            data-movie="${escapeHtml(movie.name)}" ${movie.active ? "disabled" : ""}>Delete</button>
+        </div>
       </td>
     </tr>
   `).join("");
@@ -380,11 +384,20 @@ partyPanel.addEventListener("submit", (event) => {
 });
 
 moviesPanel.addEventListener("click", (event) => {
-  const button = event.target.closest("button[data-action='delete-movie']");
+  const button = event.target.closest("button[data-action]");
   if (!button) return;
   const movie = button.dataset.movie;
-  if (!window.confirm(`Permanently delete "${movie}" from /movies?`)) return;
-  runAction(`Deleted "${movie}".`, () => postAction("/admin/api/movies/delete", { movie }));
+  if (!movie) return;
+
+  if (button.dataset.action === "rename-movie") {
+    const newName = window.prompt("New filename (must end in .mp4):", movie)?.trim();
+    if (!newName || newName === movie) return;
+    runAction(`Renamed "${movie}" to "${newName}".`, () =>
+      postAction("/admin/api/movies/rename", { movie, newName }));
+  } else if (button.dataset.action === "delete-movie") {
+    if (!window.confirm(`Permanently delete "${movie}" from /movies?`)) return;
+    runAction(`Deleted "${movie}".`, () => postAction("/admin/api/movies/delete", { movie }));
+  }
 });
 
 queuePanel.addEventListener("click", (event) => {

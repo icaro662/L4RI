@@ -656,33 +656,71 @@ export class UploadService {
     });
   }
 
-  async deleteMovie(movie) {
-    const name = String(movie || "");
+  _validateMovieFilename(movie, { allowMissing = false } = {}) {
+    const name = String(movie || "").trim();
     if (
-      !name ||
+      (!name && !allowMissing) ||
       name === "." ||
       name === ".." ||
+      name.length > 200 ||
       name !== path.basename(name) ||
       name.includes("/") ||
       name.includes("\\") ||
+      name.includes("\0") ||
+      /[\u0000-\u001f\u007f]/.test(name) ||
       !name.toLowerCase().endsWith(".mp4")
     ) {
       throw new UploadError("Invalid movie filename.", { status: 400, code: "INVALID_MOVIE" });
     }
+    return name;
+  }
 
+  async _assertMovieExists(name) {
     const fullPath = path.resolve(this.config.mediaDir, name);
     if (path.dirname(fullPath) !== this.config.mediaDir) {
       throw new UploadError("Invalid movie filename.", { status: 400, code: "INVALID_MOVIE" });
     }
-
     const stats = await fs.stat(fullPath).catch(() => null);
     if (!stats?.isFile()) {
       throw new UploadError("Movie not found.", { status: 404, code: "MOVIE_NOT_FOUND" });
     }
+    return fullPath;
+  }
 
+  async deleteMovie(movie) {
+    const name = this._validateMovieFilename(movie);
+    const fullPath = await this._assertMovieExists(name);
     await fs.unlink(fullPath);
     log("Upload", `Deleted movie "${name}".`);
     return name;
+  }
+
+  async renameMovie(movie, newName) {
+    const oldName = this._validateMovieFilename(movie);
+    const targetName = this._validateMovieFilename(newName);
+    const oldPath = await this._assertMovieExists(oldName);
+    if (oldName === targetName) {
+      return { oldName, newName: targetName };
+    }
+
+    const targetPath = path.resolve(this.config.mediaDir, targetName);
+    if (path.dirname(targetPath) !== this.config.mediaDir) {
+      throw new UploadError("Invalid movie filename.", { status: 400, code: "INVALID_MOVIE" });
+    }
+    try {
+      await fs.access(targetPath);
+      throw new UploadError("A movie with that filename already exists.", {
+        status: 409,
+        code: "MOVIE_EXISTS",
+      });
+    } catch (err) {
+      if (err instanceof UploadError) throw err;
+      if (err?.code !== "ENOENT") throw err;
+    }
+
+    await fs.rename(oldPath, targetPath);
+    log("Upload", `Renamed movie "${oldName}" to "${targetName}".`);
+    return { oldName, newName: targetName };
   }
 
   async listMoviesWithDetails(activeMovie = null) {

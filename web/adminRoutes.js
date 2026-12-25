@@ -223,6 +223,22 @@ export function createAdminRouter({ config, auth, store, uploadService, viewsDir
     res.json({ ok: true, deleted });
   }));
 
+  router.post("/admin/api/movies/rename", apiAuth, csrf, asyncHandler(async (req, res) => {
+    const movie = String(req.body?.movie || "").trim();
+    const newName = String(req.body?.newName || "").trim();
+    const active = getActiveSession();
+
+    if (active?.movie === movie) {
+      return res.status(409).json({
+        ok: false,
+        error: "This movie is currently playing. Stop or change the watch party before renaming it.",
+      });
+    }
+
+    const renamed = await uploadService.renameMovie(movie, newName);
+    res.json({ ok: true, ...renamed });
+  }));
+
   router.get("/admin/api/uploads/:id/download", apiAuth, asyncHandler(async (req, res, next) => {
     const upload = store.getUpload(String(req.params.id || ""));
     if (!upload || upload.status !== "pending") {
