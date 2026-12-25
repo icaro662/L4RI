@@ -83,7 +83,7 @@ Instead of keeping main command algorithm and any side helper algorithm used, i 
   ```
 
   The watch party and web server variables are listed in `config/.envexample`. Defaults:
-  uploaded movies must be `.mp4` files between 350 MiB and 3 GiB. The upload directory is capped at 85 GiB, and uploads must leave a 1 GiB safety margin free on the host, whichever limit is reached first. Uploads are limited to 1 per device per 24 hours, 2 per IP per 24 hours, and 1 concurrent upload globally.
+  uploaded movies must be `.mp4` files between 350 MiB and 3 GiB. The upload directory is capped at 85 GiB, and uploads must leave a 1 GiB safety margin free on the host, whichever limit is reached first. Each upload submission accepts 1–3 `.mp4` files (each within the size limits) and consumes one quota unit regardless of how many files are in the batch. Uploads are limited to 2 submissions per IP per 24 hours and 1 concurrent upload globally.
 
 4. Start the bot:
 
@@ -91,18 +91,18 @@ Instead of keeping main command algorithm and any side helper algorithm used, i 
   npm start
   ```
 
-  The public upload page (in Brazilian Portuguese) is served at `http://<host>:3000/upload` (no login required; uploads wait in the admin validation queue). The admin panel is at `http://<host>:3000/admin` and requires `ADMIN_PASSWORD`. The panel lists/removes movies, controls the active watch party (stop, change admin, change movie — changing either restarts the Java worker and shows the new admin URL), validates pending uploads (download, approve, reject), and manages rate-limited devices/IPs. State is persisted in `UPLOAD_DIR/state.json`.
+  The public upload page (in Brazilian Portuguese) is served at `http://<host>:3000/upload` (no login required; uploads wait in the admin validation queue). The admin panel is at `http://<host>:3000/admin` and requires `ADMIN_PASSWORD`. The panel renames/removes movies, controls the active watch party (stop, change admin, change movie — changing either restarts the Java worker and shows the new admin URL), validates pending uploads (download, approve, reject), and manages anonymous IP rate-limit entries. The currently playing movie cannot be renamed or deleted. State is persisted in `UPLOAD_DIR/state.json` using anonymous HMAC-derived IP bucket keys and random public IDs only; raw IP addresses are never persisted or exposed.
 
   Web/upload environment variables:
 
   * `ADMIN_PASSWORD` (required) — admin login password.
-  * `ADMIN_SESSION_SECRET` (required, ≥16 chars) — signs admin sessions and upload-device cookies.
+  * `ADMIN_SESSION_SECRET` (required, ≥16 chars) — signs admin sessions and derives anonymous IP bucket keys.
   * `WEB_PORT` (default `3000`).
   * `UPLOAD_DIR` (default `/uploads`) — pending uploads, temp files, and queue state.
   * `UPLOAD_MIN_BYTES` / `UPLOAD_MAX_BYTES` (defaults `367001600` / `3221225472`, i.e. 350 MiB / 3 GiB).
   * `UPLOAD_RESERVE_BYTES` (default `91268055040` = 85 GiB) — hard cap on total space used by `UPLOAD_DIR`.
   * `UPLOAD_SAFETY_MARGIN_BYTES` (default `1073741824` = 1 GiB) — disk space kept free on the host. Available upload space is the lower of the remaining directory cap and `freeBytes - safetyMarginBytes`.
-  * `UPLOAD_DEVICE_DAILY_LIMIT` / `UPLOAD_IP_DAILY_LIMIT` / `UPLOAD_MAX_CONCURRENT` (defaults `1` / `2` / `1`).
+  * `UPLOAD_IP_DAILY_LIMIT` / `UPLOAD_MAX_CONCURRENT` (defaults `2` / `1`). Each submission of 1–3 files counts as one upload toward the IP daily limit.
   * `WEB_COOKIE_SECURE` (default `false`) and `WEB_TRUST_PROXY` (default `false`). Set `WEB_COOKIE_SECURE=true` if serving over HTTPS.
 
   The web app is exposed over plain HTTP; consider putting it behind an HTTPS reverse proxy. Open port `3000` in the host firewall/cloud security list, and ensure `WATCH_MEDIA_DIR` (`/movies` in Docker) and `UPLOAD_DIR` (`/uploads` in Docker) are writable/mounted as shown in `docker/docker-compose.yml`.
