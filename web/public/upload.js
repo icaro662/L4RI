@@ -12,6 +12,7 @@ const infoMaxSize = document.getElementById("info-max-size");
 
 const DEFAULT_MIN_LABEL = "350 MB";
 const DEFAULT_MAX_LABEL = "3 GB";
+const DEFAULT_MAX_FILES = 3;
 
 let limits = null;
 let rateLimit = { allowed: true, retryAfterSec: 0 };
@@ -35,6 +36,10 @@ function formatWait(seconds) {
   if (minutes < 60) return `${minutes} ${minutes === 1 ? "minuto" : "minutos"}`;
   const hours = Math.ceil(minutes / 60);
   return `${hours} ${hours === 1 ? "hora" : "horas"}`;
+}
+
+function maxFilesLabel() {
+  return limits?.maxFiles || DEFAULT_MAX_FILES;
 }
 
 function minSizeLabel() {
@@ -62,8 +67,12 @@ function setStatus(message, type = "info") {
   statusEl.setAttribute("role", type === "error" ? "alert" : "status");
 }
 
+function selectedFiles() {
+  return Array.from(fileInput.files || []);
+}
+
 function updateButtonState() {
-  uploadButton.disabled = uploading || !rateLimit.allowed;
+  uploadButton.disabled = uploading || !rateLimit.allowed || selectedFiles().length === 0;
 }
 
 function updateTooltipLimits() {
@@ -78,7 +87,7 @@ function renderLimits() {
 
   if (!rateLimit.allowed && statusEl.hidden) {
     setStatus(
-      `Limite de envios atingido para este dispositivo/IP. Tente novamente em ${formatWait(rateLimit.retryAfterSec)}.`,
+      `Limite de envios atingido para este IP. Tente novamente em ${formatWait(rateLimit.retryAfterSec)}.`,
       "error",
     );
   }
@@ -108,25 +117,29 @@ async function loadStatus() {
 }
 
 function updateFileInfo() {
-  const file = fileInput.files?.[0];
-  if (!file) {
+  const files = selectedFiles();
+  if (files.length === 0) {
     fileInfo.textContent = "Nenhum arquivo selecionado.";
+    updateButtonState();
     return;
   }
-  fileInfo.textContent = `${file.name} · ${formatBytes(file.size)}`;
+
+  const header = `${files.length} de ${maxFilesLabel()} arquivo(s) selecionado(s):`;
+  fileInfo.textContent = [header, ...files.map((file) => `• ${file.name} · ${formatBytes(file.size)}`)].join("\n");
+  updateButtonState();
 }
 
 function validateFile(file) {
   if (!file) return "Escolha um arquivo MP4 antes de enviar.";
   if (!file.name.toLowerCase().endsWith(".mp4")) {
-    return "Formato inválido: apenas arquivos .mp4 são aceitos.";
+    return `Arquivo "${file.name}": apenas arquivos .mp4 são aceitos.`;
   }
   if (limits) {
     if (file.size < limits.minBytes) {
-      return `Arquivo muito pequeno: o tamanho mínimo é ${formatBytes(limits.minBytes)}.`;
+      return `Arquivo "${file.name}" muito pequeno: o tamanho mínimo por arquivo é ${formatBytes(limits.minBytes)}.`;
     }
     if (file.size > limits.maxBytes) {
-      return `Arquivo muito grande: o tamanho máximo é ${formatBytes(limits.maxBytes)}.`;
+      return `Arquivo "${file.name}" muito grande: o tamanho máximo por arquivo é ${formatBytes(limits.maxBytes)}.`;
     }
     if (!rateLimit.allowed) {
       return `Limite de envios atingido. Tente novamente em ${formatWait(rateLimit.retryAfterSec)}.`;
@@ -135,22 +148,41 @@ function validateFile(file) {
   return null;
 }
 
+function validateFiles(files) {
+  if (!files.length) return "Escolha pelo menos um arquivo MP4 antes de enviar.";
+  if (files.length > maxFilesLabel()) {
+    return `Envie no máximo ${maxFilesLabel()} arquivos MP4 por vez.`;
+  }
+  for (const file of files) {
+    const error = validateFile(file);
+    if (error) return error;
+  }
+  return null;
+}
+
+function responseFilePrefix(body) {
+  const message = typeof body?.message === "string" ? body.message : "";
+  const match = message.match(/^(.+?\.mp4):\s/i);
+  return match ? `Arquivo "${match[1]}": ` : "";
+}
+
 function errorMessageForResponse(status, body) {
   const code = typeof body.code === "string" ? body.code : "";
+  const prefix = responseFilePrefix(body);
 
   switch (code) {
     case "MISSING_FILE":
-      return "Escolha um arquivo MP4 antes de enviar.";
+      return "Escolha pelo menos um arquivo MP4 antes de enviar.";
     case "INVALID_FILE_TYPE":
-      return "Formato inválido: apenas arquivos .mp4 são aceitos.";
+      return `${prefix}Formato inválido: apenas arquivos .mp4 são aceitos.`;
     case "INVALID_MIME_TYPE":
-      return "Tipo de arquivo inválido: envie um vídeo MP4.";
+      return `${prefix}Tipo de arquivo inválido: envie um vídeo MP4.`;
     case "INVALID_MP4":
-      return "O arquivo não parece ser um MP4 válido (assinatura MP4 ausente ou inválida).";
+      return `${prefix}O arquivo não parece ser um MP4 válido (assinatura MP4 ausente ou inválida).`;
     case "FILE_TOO_SMALL":
-      return `Arquivo muito pequeno: o tamanho mínimo é ${minSizeLabel()}.`;
+      return `${prefix}Arquivo muito pequeno: o tamanho mínimo por arquivo é ${minSizeLabel()}.`;
     case "FILE_TOO_LARGE":
-      return `Arquivo muito grande: o tamanho máximo é ${maxSizeLabel()}.`;
+      return `${prefix}Arquivo muito grande: o tamanho máximo por arquivo é ${maxSizeLabel()}.`;
     case "INSUFFICIENT_STORAGE":
       return `Não há espaço suficiente no servidor para este envio.${storageErrorLabel()}`;
     case "RATE_LIMITED": {
@@ -165,14 +197,14 @@ function errorMessageForResponse(status, body) {
     case "UPLOAD_ABORTED":
       return "O envio foi interrompido antes de terminar. Tente novamente.";
     case "WRITE_FAILED":
-      return "O servidor não conseguiu salvar o arquivo. Tente novamente.";
+      return `${prefix}O servidor não conseguiu salvar o arquivo. Tente novamente.`;
     case "INVALID_CONTENT_TYPE":
     case "INVALID_MULTIPART":
     case "INVALID_FILE_FIELD":
     case "LENGTH_REQUIRED":
       return "O envio não foi reconhecido pelo servidor. Recarregue a página e tente novamente.";
     case "TOO_MANY_FILES":
-      return "Envie apenas um arquivo por vez.";
+      return `Envie no máximo ${maxFilesLabel()} arquivos MP4 por vez.`;
     case "INTERNAL_ERROR":
       return `Erro interno do servidor (HTTP ${status}). Tente novamente em instantes.`;
     default:
@@ -180,7 +212,7 @@ function errorMessageForResponse(status, body) {
         return `Limite de envios atingido. Tente novamente em ${formatWait(body.retryAfterSec || 60)}.`;
       }
       if (status === 413) {
-        return `Arquivo fora dos limites permitidos (${minSizeLabel()} a ${maxSizeLabel()}).`;
+        return `Arquivo fora dos limites permitidos (${minSizeLabel()} a ${maxSizeLabel()} por arquivo).`;
       }
       if (status === 507) {
         return "Não há espaço suficiente no servidor para este envio no momento.";
@@ -213,6 +245,13 @@ document.addEventListener("keydown", (event) => {
 });
 
 fileInput.addEventListener("change", () => {
+  const files = selectedFiles();
+  if (files.length > maxFilesLabel()) {
+    fileInput.value = "";
+    updateFileInfo();
+    setStatus(`Envie no máximo ${maxFilesLabel()} arquivos MP4 por vez.`, "error");
+    return;
+  }
   updateFileInfo();
   clearStatus();
 });
@@ -234,15 +273,19 @@ for (const eventName of ["dragleave", "drop"]) {
 dropZone.addEventListener("drop", (event) => {
   const files = event.dataTransfer?.files;
   if (!files || files.length === 0) return;
+  if (files.length > maxFilesLabel()) {
+    setStatus(`Envie no máximo ${maxFilesLabel()} arquivos MP4 por vez.`, "error");
+    return;
+  }
   try {
     const transfer = new DataTransfer();
-    transfer.items.add(files[0]);
+    for (const file of files) transfer.items.add(file);
     fileInput.files = transfer.files;
     updateFileInfo();
     clearStatus();
   } catch {
     setStatus(
-      "Seu navegador não conseguiu anexar o arquivo arrastado. Use o seletor de arquivos.",
+      "Seu navegador não conseguiu anexar os arquivos arrastados. Use o seletor de arquivos.",
       "error",
     );
   }
@@ -252,21 +295,22 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   if (uploading) return;
 
-  const file = fileInput.files?.[0];
-  const validationError = validateFile(file);
+  const files = selectedFiles();
+  const validationError = validateFiles(files);
   if (validationError) {
     setStatus(validationError, "error");
     return;
   }
 
   const data = new FormData();
-  data.append("file", file);
+  for (const file of files) data.append("files", file);
 
   uploading = true;
   updateButtonState();
   progress.hidden = false;
   progress.value = 0;
-  setStatus("Enviando arquivo…", "info");
+  const fileLabel = files.length === 1 ? "Enviando arquivo…" : `Enviando ${files.length} arquivos…`;
+  setStatus(fileLabel, "info");
 
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "/api/upload");
@@ -277,7 +321,7 @@ form.addEventListener("submit", (event) => {
     if (!progressEvent.lengthComputable) return;
     const percent = Math.round((progressEvent.loaded / progressEvent.total) * 100);
     progress.value = percent;
-    setStatus(`Enviando arquivo… ${percent}%`, "info");
+    setStatus(`${fileLabel} ${percent}%`, "info");
   });
 
   const finish = async (message, type = "info") => {
@@ -294,13 +338,13 @@ form.addEventListener("submit", (event) => {
     const body = xhr.response && typeof xhr.response === "object" ? xhr.response : {};
     if (xhr.status >= 200 && xhr.status < 300) {
       progress.value = 100;
-      const upload = body.upload;
+      const count = Array.isArray(body.uploads) ? body.uploads.length : files.length;
       form.reset();
       updateFileInfo();
-      finish(
-        `Envio recebido! Protocolo ${upload?.id || "desconhecido"}. O arquivo entrou na fila de validação e ficará disponível após a aprovação de um admin.`,
-        "success",
-      );
+      const queued = count === 1
+        ? "O arquivo entrou na fila de validação e ficará disponível após a aprovação de um admin."
+        : `Os ${count} arquivos entraram na fila de validação e ficarão disponíveis após a aprovação de um admin.`;
+      finish(`Envio recebido! ${queued}`, "success");
       return;
     }
 

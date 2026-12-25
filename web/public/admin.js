@@ -115,7 +115,7 @@ function renderStorage() {
       <dt>Total</dt><dd>${escapeHtml(formatBytes(storage.totalBytes))}</dd>
     </dl>
     <p class="muted small">
-      Uploads must be ${escapeHtml(formatBytes(state.limits.minBytes))}–${escapeHtml(formatBytes(state.limits.maxBytes))} MP4 files.
+      Up to 3 MP4 files per upload, each between ${escapeHtml(formatBytes(state.limits.minBytes))} and ${escapeHtml(formatBytes(state.limits.maxBytes))}.
     </p>
   `;
 }
