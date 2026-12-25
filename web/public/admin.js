@@ -221,10 +221,6 @@ function renderQueue() {
           ${upload.approvedName ? `<div class="muted small">Approved as <code>${escapeHtml(upload.approvedName)}</code></div>` : ""}
         </td>
         <td>${escapeHtml(formatBytes(upload.size))}</td>
-        <td class="small">
-          <div class="mono">${escapeHtml(String(upload.deviceId || "").slice(0, 12))}…</div>
-          <div class="muted">${escapeHtml(upload.maskedIp || "unknown IP")}</div>
-        </td>
         <td>${escapeHtml(formatDate(upload.uploadedAt))}</td>
         <td>${actions}</td>
       </tr>
@@ -234,7 +230,7 @@ function renderQueue() {
   queuePanel.innerHTML = `
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Status</th><th>File</th><th>Size</th><th>Uploader</th><th>Uploaded</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Status</th><th>File</th><th>Size</th><th>Uploaded</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
@@ -243,12 +239,15 @@ function renderQueue() {
 
 function renderRateLimits() {
   if (!state.rateLimits.length) {
-    rateLimitsPanel.innerHTML = '<p class="empty">No devices or IPs are currently rate-limited.</p>';
+    rateLimitsPanel.innerHTML = '<p class="empty">No anonymous IPs are tracked yet.</p>';
     return;
   }
 
   const rows = state.rateLimits.map((entry) => {
     const entryId = escapeHtml(entry.id);
+    const uploadCount = entry.bypass
+      ? `${escapeHtml(entry.uploads)} uploads`
+      : `${escapeHtml(entry.uploads)} / ${escapeHtml(entry.uploadLimit)} uploads`;
     const status = entry.bypass
       ? '<span class="badge live">unlimited</span>'
       : entry.limited
@@ -257,25 +256,22 @@ function renderRateLimits() {
 
     const actions = entry.bypass
       ? `<button class="button small" type="button" data-action="rate-limit" data-rate-action="restore"
-           data-kind="${escapeHtml(entry.kind)}" data-entry-id="${entryId}">Restore limits</button>`
+           data-entry-id="${entryId}">Restore limits</button>`
       : `
         <div class="button-row">
           <button class="button small" type="button" data-action="rate-limit" data-rate-action="reset"
-            data-kind="${escapeHtml(entry.kind)}" data-entry-id="${entryId}">Reset counters</button>
+            data-entry-id="${entryId}">Reset counters</button>
           <button class="button small" type="button" data-action="rate-limit" data-rate-action="unlimit"
-            data-kind="${escapeHtml(entry.kind)}" data-entry-id="${entryId}">Unlimit</button>
+            data-entry-id="${entryId}">Unlimit</button>
         </div>
       `;
 
     return `
       <tr>
-        <td><span class="badge">${escapeHtml(entry.kind)}</span></td>
         <td>
           <div class="mono">${escapeHtml(entry.label)}</div>
-          ${entry.kind === "device" && entry.maskedIp ? `<div class="muted small">${escapeHtml(entry.maskedIp)}</div>` : ""}
         </td>
-        <td>${escapeHtml(entry.uploads)} / ${escapeHtml(entry.uploadLimit)} uploads</td>
-        <td>${escapeHtml(entry.attempts)} / ${escapeHtml(entry.attemptLimit)} attempts</td>
+        <td>${uploadCount}</td>
         <td>${status}</td>
         <td>${actions}</td>
       </tr>
@@ -285,7 +281,7 @@ function renderRateLimits() {
   rateLimitsPanel.innerHTML = `
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Type</th><th>Device / IP</th><th>Uploads</th><th>Attempts</th><th>Status</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Anonymous IP</th><th>Uploads</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
@@ -300,13 +296,12 @@ function renderActiveUploads() {
 
   const rows = state.activeUploads.map((upload) => {
     const startedAt = new Date(upload.startedAt).toISOString();
-    const deviceId = `${String(upload.deviceId || "").slice(0, 12)}…`;
     return `
       <div class="active-upload-row">
         <div class="active-upload-main">
           <code class="active-upload-file">${escapeHtml(upload.originalName || "waiting for file")}</code>
           <div class="active-upload-meta muted small">
-            Device ${escapeHtml(deviceId)} · Upload ${escapeHtml(String(upload.id).slice(-12))}
+            Upload ${escapeHtml(String(upload.id).slice(-12))}
           </div>
         </div>
         <div class="active-upload-stats">
@@ -420,8 +415,8 @@ queuePanel.addEventListener("click", (event) => {
 rateLimitsPanel.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-action='rate-limit']");
   if (!button) return;
-  const { kind, entryId, rateAction } = button.dataset;
-  if (!kind || !entryId || !rateAction) return;
+  const { entryId, rateAction } = button.dataset;
+  if (!entryId || !rateAction) return;
 
   const labels = {
     reset: "Rate-limit counters reset.",
@@ -430,7 +425,7 @@ rateLimitsPanel.addEventListener("click", (event) => {
   };
 
   runAction(labels[rateAction] || "Rate limit updated.", () =>
-    postAction(`/admin/api/rate-limits/${encodeURIComponent(kind)}/${encodeURIComponent(entryId)}`, {
+    postAction(`/admin/api/rate-limits/${encodeURIComponent(entryId)}`, {
       action: rateAction,
     }));
 });
