@@ -4,7 +4,6 @@
 
 import axios from "axios";
 import { log, error as logError } from '../utils/logger.js';
-import { isWatchPartyActive } from '../services/watchPartyService.js';
 
 /**
  * Searches YouTube for videos matching a user query using the YouTube Data API v3
@@ -35,12 +34,6 @@ export async function handleYoutube(message, args, clients) {
     });
   }
 
-  if (isWatchPartyActive()) {
-    return message.reply({
-      ping: false,
-      content: "YouTube downloads are paused while a watch party is running to protect playback stability.",
-    });
-  }
 
   try {
     // Step 2: Query YouTube Data API v3 for top video match.
